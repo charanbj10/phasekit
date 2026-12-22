@@ -1,21 +1,32 @@
 ---
 name: phases
-description: Build a large feature in phases, each in its own named Claude Code session, so this chat stays small. Use when the user asks for a feature that needs several separate stages of work across many files, such as a billing system or a full auth flow, or wants to continue a feature saved in .phasekit/. Do not use for bug fixes, questions, or anything that fits in one stage.
+description: Run work in named Claude Code sub sessions, so this chat stays small. Use when the user asks for a feature that needs several separate stages of work across many files, such as a billing system or a full auth flow; wants to continue a feature saved in .phasekit/; or asks to create, list, open or reuse a sub session. Do not use for bug fixes, questions, or anything that fits in one stage, unless the user asks for a sub session.
 ---
 
-# Phases
+# Sub sessions
 
-This is the main session. You plan and coordinate. Each phase runs in its own full Claude Code session, which the user can open from `claude -r`. Do not use subagents for the phases, and do not do phase work here.
+This is the main session. You plan and coordinate. Each phase or task runs in its own full Claude Code session, which the user can also open from `claude -r`. Do not use subagents in their place, and do not do their work here.
 
-Keep this chat small: do not read the files a phase changed or its session's output, unless the user asks.
+Keep this chat small: do not read the files a sub session changed or its output, unless the user asks.
 
 The script is `python3 "${CLAUDE_PLUGIN_ROOT}/scripts/phasekit.py"`, written below as `phasekit`. Run it from the project folder.
 
+| Command | Use |
+|---|---|
+| `phasekit start N` | Open the sub session for phase N of the plan |
+| `phasekit new "Title" "task"` | Open a sub session for any other task |
+| `phasekit wait WHICH` | Wait for it and get its short report |
+| `phasekit send WHICH "text"` | Continue that same session, with its memory |
+| `phasekit open WHICH` | Show it in a new terminal tab |
+| `phasekit list` | Every sub session of this project, old features included |
+
+WHICH is a phase number of the current feature, such as `1`, or a name from the list, such as `s4`.
+
 ## Start a feature
 
-1. If `.phasekit/plan.md` exists with unfinished phases, go to "Continue later". If it is a different feature from the one requested, ask the user before replacing it. If all its phases are done, move everything in `.phasekit/` except `archive` into `.phasekit/archive/<feature-name>/`.
+1. If `.phasekit/plan.md` exists with unfinished phases, go to "Continue later". If it is a different feature from the one requested, ask the user before replacing it. If all its phases are done, move `plan.md` and `handoffs/` into `.phasekit/archive/<feature-name>/`. Leave `sessions.json` and `results/` where they are.
 2. Look at the project only as much as you need to split the work.
-3. Propose 2 to 6 phases. Each must be useful and testable on its own, and big enough to be worth a separate session. Ask about choices that would be costly to change later. In the same message, ask whether phase sessions may edit files without asking each time. Wait for the user to agree.
+3. Propose 2 to 6 phases. Each must be useful and testable on its own, and big enough to be worth a separate session. Ask about choices that would be costly to change later. In the same message, ask whether sub sessions may edit files without asking each time. Wait for the user to agree.
 4. Write `.phasekit/plan.md` in exactly this shape. Keep the feature name and phase titles short: they become the session names.
 
 ```
@@ -37,20 +48,26 @@ Two or three sentences.
 
 `[ ]` is to do, `[~]` is in progress, `[x]` is done. The script changes these marks.
 
-## Run a phase
+Run the phases one at a time, in order. Use `start N --note "..."` for anything the user said that is not in the plan.
 
-Run one phase at a time, in order.
+## Start any other sub session
 
-1. Run `phasekit start N`. Add `--accept-edits` only if the user allowed edits without asking. Use `--note "..."` for anything the user said that is not in the plan.
-2. Tell the user the session name and how to open it.
-3. Run `phasekit wait N` as a background command with the longest timeout allowed. Do not poll or check on it yourself. If it ends without printing a result, run it again.
+Use `phasekit new` when the user asks for a sub session, for example to write docs or investigate a bug. Give it a short clear title and a task that stands on its own, because it cannot see this chat. Sub sessions share the project folder, so do not run two at once that may edit the same files.
+
+## Run and wait
+
+1. Start it. Add `--accept-edits` only if the user allowed edits without asking.
+2. Tell the user its name. The script opens it in a new terminal tab if it can. Otherwise pass on the command it prints.
+3. Run `phasekit wait WHICH` as a background command with the longest timeout allowed. Do not poll or check on it yourself. If it ends without printing a result, run it again.
 4. Act on the first word it prints:
-   - `PHASE DONE`: tell the user in a few lines what was done, how it was checked, and any open issue. Save new decisions in the plan. Ask whether to start the next phase, unless they already told you to run them all.
-   - `PHASE BLOCKED`: ask the user the question, save the answer under Decisions, run `phasekit send N "answer"`, then wait again.
-   - `NEEDS USER`: the session is waiting for a permission or an answer. Tell the user how to open it. Then run `phasekit wait N --after-prompt` in the background. Never approve it for them.
-   - `STOPPED` or `BAD HANDOFF`: tell the user what happened and offer to continue the session with `phasekit send N "..."`.
+   - `DONE`: tell the user in a few lines what was done, how it was checked, and any open issue. For a phase, save new decisions in the plan and ask whether to start the next one, unless they already told you to run them all.
+   - `BLOCKED`: ask the user the question, run `phasekit send WHICH "answer"`, then wait again. For a phase, also save the answer under Decisions.
+   - `NEEDS USER`: it is waiting for a permission or an answer. Tell the user how to open it. Then run `phasekit wait WHICH --after-prompt` in the background. Never approve it for them.
+   - `STOPPED` or `BAD REPORT`: tell the user what happened and offer to continue it with `phasekit send WHICH "..."`.
 
-If the user wants a change to a finished phase, make small changes here. For large ones, use `phasekit send N "request"`, which continues that phase's own session.
+## Reuse a sub session
+
+When new work is closely related to an earlier sub session, run `phasekit list` and offer to continue that one with `send`, then wait. Its whole history is loaded again, so for unrelated work a new sub session costs less. `send` restarts the session, so a tab that shows it may close: use `open` to show it again. If the user worked in a sub session on their own, you have not seen that work.
 
 ## Continue later
 
