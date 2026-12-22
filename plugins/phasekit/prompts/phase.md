@@ -5,7 +5,7 @@ The main session cannot see this conversation. It only reads the handoff file yo
 1. Read `.phasekit/plan.md`{previous}. Open older handoffs only when you need a detail from them.
 2. Do this phase only. Follow the rules and decisions in the plan. Do not start later phases and do not edit `plan.md`. Work directly in this folder, not in a git worktree, because the next phase continues from your files.
 3. Check your work by running the project's tests or the code itself.
-4. Write `.phasekit/handoffs/{number:02d}.md` in under {max_words} words, in exactly this shape:
+4. Write `{report}` in under {max_words} words, in exactly this shape:
 
 ```
 ## Status
