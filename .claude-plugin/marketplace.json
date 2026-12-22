@@ -1,12 +1,12 @@
 {
   "name": "phasekit",
-  "description": "Build large features in Claude Code while the main chat stays small",
+  "description": "Keep very large Claude Code projects going across many sessions",
   "owner": { "name": "charanbj10" },
   "plugins": [
     {
       "name": "phasekit",
       "source": "./plugins/phasekit",
-      "description": "Splits a large feature into phases and runs each one in its own named session"
+      "description": "Saved progress and reusable named sub sessions for very large projects"
     }
   ]
 }
