@@ -10,6 +10,7 @@
   note                                      SessionStart hook: tell Claude what exists
 
 WHICH is a phase number of the current feature (1) or a name from the list (s4).
+TEXT and TASK can be "-" to read them from stdin.
 """
 import argparse
 import json
@@ -21,7 +22,22 @@ import sys
 import time
 from pathlib import Path
 
-PROJECT = Path(os.environ.get("CLAUDE_PROJECT_DIR") or ".").resolve()
+
+
+def find_project():
+    """The project folder, also when this runs from one of its subfolders."""
+    if os.environ.get("CLAUDE_PROJECT_DIR"):
+        return Path(os.environ["CLAUDE_PROJECT_DIR"]).resolve()
+    here = Path.cwd()
+    for folder in (here, *here.parents):
+        if (folder / ".phasekit").is_dir():
+            return folder
+        if (folder / ".git").exists() or folder == Path.home():
+            break
+    return here
+
+
+PROJECT = find_project()
 ROOT = PROJECT / ".phasekit"
 PLAN = ROOT / "plan.md"
 SESSIONS = ROOT / "sessions.json"
@@ -39,6 +55,10 @@ def fail(message):
     sys.exit(f"phasekit: {message}")
 
 
+def read_text(value):
+    return sys.stdin.read().strip() if value == "-" else value
+
+
 # --- plan -------------------------------------------------------------------
 
 def read_plan():
@@ -46,14 +66,17 @@ def read_plan():
     if not PLAN.exists():
         return None, {}
     lines = PLAN.read_text(encoding="utf-8").splitlines()
-    feature = next((l[2:].strip() for l in lines if l.startswith("# ")), "feature")
+    feature = next((line[2:].strip() for line in lines if line.startswith("# ")), "feature")
     found = (PHASE.match(line.rstrip()) for line in lines)
     return feature, {int(m[2]): (m[1], m[3]) for m in found if m}
 
 
 def in_current_plan(session):
+    """False for older features, also when the new one has the same name."""
     feature, phases = read_plan()
-    return session["feature"] == feature and session["phase"] in phases
+    if session["feature"] != feature or session["phase"] not in phases:
+        return False
+    return find_session(str(session["phase"]))["ref"] == session["ref"]
 
 
 def mark_phase(session, mark):
@@ -99,9 +122,11 @@ def find_session(which):
 # --- Claude Code ------------------------------------------------------------
 
 def claude(*args):
+    # Without this, a session started from inside Claude Code can be hidden in `claude -r`.
+    env = {**os.environ, "CLAUDE_CODE_FORCE_SESSION_PERSISTENCE": "1"}
     try:
         return subprocess.run(["claude", *args], capture_output=True, text=True,
-                              stdin=subprocess.DEVNULL, cwd=PROJECT)
+                              stdin=subprocess.DEVNULL, cwd=PROJECT, env=env)
     except FileNotFoundError:
         fail("the 'claude' command was not found")
 
@@ -225,7 +250,7 @@ def check_report(session):
     status = None
     if "## Status" in lines:
         after = lines[lines.index("## Status") + 1:]
-        status = next((l.lower() for l in after if l), None)
+        status = next((line.lower() for line in after if line), None)
         if status not in ("done", "blocked"):
             problems.append('the line under "## Status" must be only: done, or: blocked')
     return status, problems
@@ -244,11 +269,12 @@ def cmd_start(args):
     unfinished = [n for n, (m, _) in phases.items() if n < number and m != "x"]
     if unfinished:
         fail(f"phase {unfinished[0]} is not done yet")
+    note = read_text(args.note)
     report = f".phasekit/handoffs/{number:02d}.md"
     previous = f" and `.phasekit/handoffs/{number - 1:02d}.md`" if number > 1 else ""
     prompt = (PROMPTS / "phase.md").read_text(encoding="utf-8").format(
         number=number, feature=feature, title=title, previous=previous, report=report,
-        max_words=MAX_WORDS, extra=f"\nFrom the user: {args.note}" if args.note else "")
+        max_words=MAX_WORDS, extra=f"\nFrom the user: {note}" if note else "")
     create({"ref": next_ref(), "name": f"{feature[:40]} - phase {number} - {title[:40]}",
             "feature": feature, "phase": number, "report": report,
             "accept_edits": args.accept_edits}, prompt)
@@ -258,7 +284,7 @@ def cmd_new(args):
     ref = next_ref()
     report = f".phasekit/results/{ref}.md"
     prompt = (PROMPTS / "task.md").read_text(encoding="utf-8").format(
-        title=args.title, task=args.task, report=report, max_words=MAX_WORDS)
+        title=args.title, task=read_text(args.task), report=report, max_words=MAX_WORDS)
     create({"ref": ref, "name": args.title[:80], "feature": None, "phase": None,
             "report": report, "accept_edits": args.accept_edits}, prompt)
 
@@ -267,6 +293,7 @@ def wait_until_idle(session, skip_blocked):
     """Return Claude Code's row for the session once it is no longer working."""
     while True:
         row = running_sessions().get(session["id"], {"state": "closed"})
+        row.setdefault("state", "working")
         remember_full_id(session, row)
         if row["state"] != "blocked":
             skip_blocked = False
@@ -308,11 +335,19 @@ def cmd_send(args):
     if session["phase"] and not in_current_plan(session):
         # An older feature: its handoffs were archived, so report somewhere else.
         session["report"] = f".phasekit/results/{session['ref']}.md"
+    text = (f"Message from the main session:\n\n{read_text(args.text)}\n\n"
+            f"When finished, write {session['report']} in the same shape as before: "
+            f"{', '.join(SECTIONS)}.")
     report = PROJECT / session["report"]
     report.parent.mkdir(parents=True, exist_ok=True)
+    old_report = report.read_text(encoding="utf-8") if report.exists() else None
     report.unlink(missing_ok=True)
-    continue_session(session, f"{args.text}\n\nWhen finished, write {session['report']} "
-                     f"in the same shape as before: {', '.join(SECTIONS)}.")
+    try:
+        continue_session(session, text)
+    except SystemExit:
+        if old_report is not None:  # nothing was sent, so keep the last report
+            report.write_text(old_report, encoding="utf-8")
+        raise
     mark_phase(session, "~")
     print(f"Sent to {session['ref']}: {session['name']}\n"
           f"To see it: open {session['ref']}")
