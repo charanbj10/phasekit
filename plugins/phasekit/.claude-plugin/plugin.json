@@ -1,6 +1,6 @@
 {
   "name": "phasekit",
-  "version": "0.4.1",
+  "version": "0.5.0",
   "description": "Keeps very large projects going across many sessions, with saved progress and reusable named sub sessions",
   "author": { "name": "charanbj10" },
   "repository": "https://github.com/charanbj10/phasekit"
