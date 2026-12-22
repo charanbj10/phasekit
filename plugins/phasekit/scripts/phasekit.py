@@ -101,6 +101,16 @@ def find_session(name):
     return found[-1] if found else None
 
 
+def report_path(name, ref):
+    """Name the report after the session, such as results/shop-payments.md."""
+    slug = re.sub(r"[\W_]+", "-", name.casefold()).strip("-")[:60] or ref
+    path = f".phasekit/results/{slug}.md"
+    # Two different names, such as "A/B" and "A B", can give the same file name.
+    taken = any(s["report"] == path and s["name"].casefold() != name.casefold()
+                for s in load_sessions())
+    return f".phasekit/results/{slug}-{ref}.md" if taken else path
+
+
 def require_session(name):
     session = find_session(name)
     if not session:
@@ -287,17 +297,24 @@ def cmd_run(args):
         return finish(old)
 
     ref = f"s{max((int(s['ref'][1:]) for s in load_sessions()), default=0) + 1}"
-    session = {"ref": ref, "name": old["name"] if old else name,
-               "report": f".phasekit/results/{ref}.md", "accept_edits": args.accept_edits}
+    name = old["name"] if old else name
+    session = {"ref": ref, "name": name, "report": report_path(name, ref),
+               "accept_edits": args.accept_edits}
+    report = PROJECT / session["report"]
+    report.parent.mkdir(parents=True, exist_ok=True)
     earlier = ""
     if old:
         print(f"New session for \"{old['name']}\", because {reason}.", flush=True)
-        if (PROJECT / old["report"]).exists():
+        last_report = PROJECT / old["report"]
+        previous = report.with_name(f"{report.stem}-previous.md")
+        if last_report.exists():
+            # Move it away, or it would be taken for the new session's report.
+            last_report.replace(previous)
+        if previous.exists():
             earlier = (f"\nAn earlier session did the previous work in this area. "
-                       f"Its last report is `{old['report']}`.")
+                       f"Its last report is `.phasekit/results/{previous.name}`.")
     if PLAN.exists():
         earlier += "\nThe project's goal, rules and areas are in `.phasekit/plan.md`."
-    (PROJECT / session["report"]).parent.mkdir(parents=True, exist_ok=True)
     start_session(session, PROMPT.read_text(encoding="utf-8").format(
         title=session["name"], task=task, earlier=earlier, report=session["report"],
         max_words=MAX_WORDS))
