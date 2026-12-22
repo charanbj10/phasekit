@@ -1,10 +1,21 @@
 # phasekit
 
-A Claude Code plugin that builds large features in **sub sessions**, so your main chat stays small.
+A Claude Code plugin for **very large projects**: work that lasts days or weeks and does not fit in one chat.
 
-Ask for a big feature as you normally would. Claude splits it into phases and opens a real, named Claude Code session for each one. Only a short summary comes back to your main chat.
+It saves where you are, so a fresh chat can continue without explanations. For big separate parts of a project, it also gives you named sub sessions that you can reopen and reuse.
 
-**Status: early version (0.3.1).** Token savings have not been measured yet.
+**Status: early version (0.4.0).** Savings on very large projects are not proven yet.
+
+## When not to use it
+
+For small and medium features, use normal Claude Code. We built the same finance app both ways with Opus 5.6, using phasekit 0.3:
+
+| | Tokens (weighted by price) | Result |
+|---|---|---|
+| Normal chat | 275k | Complete, all tests pass |
+| phasekit 0.3 | 1,000k | Complete, similar quality |
+
+Every new session has a starting cost, so splitting medium work wastes tokens. This is one run on one app. Since 0.4, phasekit is told to leave questions, fixes, and small and medium features to your normal chat.
 
 ## Install
 
@@ -19,75 +30,67 @@ Start a new session afterwards.
 
 ## Use
 
-There are no commands to learn:
+**Work in your normal chat.** For a very large project, Claude agrees a plan with you and saves it in `.phasekit/plan.md`.
+
+**When the chat gets big,** phasekit shows a short warning. At a good stopping point:
 
 ```text
-Build a billing system with invoices, payments and refunds
+You:  save progress
+You:  /clear
+You:  continue
 ```
 
-Claude proposes phases and waits for your agreement. If it does not split a big task by itself, say "use phasekit for this". Small tasks work as usual.
+The new chat starts small and already knows where you stopped. The same works after a night or a week.
 
-## See the sub sessions
-
-Every phase has its own session, named after the feature:
+**For a big separate part of the project,** ask for a sub session:
 
 ```text
-Billing - phase 1 - Database models
-Billing - phase 2 - API endpoints
-```
-
-- A new sub session opens in a new tab in tmux, iTerm2, Windows Terminal and GNOME Terminal, and in a new window in macOS Terminal. Elsewhere, including the VS Code terminal, Claude gives you the command to run. To turn this off, set the environment variable `PHASEKIT_OPEN=0`.
-- `claude -r` lists them, so you can open one and chat with it like any session.
-- `claude agents` shows which are working, finished or waiting for you.
-
-If a phase session needs a permission, your main chat tells you which one to open. Claude never approves it for you.
-
-## Reuse them, or use them for anything
-
-The main session keeps a list of every sub session in the project, including those from earlier features. Just ask:
-
-```text
+Create a sub session for payments and add refunds
+Ask the payments session to support partial refunds
 Show my sub sessions
-Ask the database session to add a refunds table
-Create a sub session to write the API docs
-Open the docs session
+Open the payments session
+How many tokens has this project used?
 ```
 
-Reusing a sub session loads its whole history again, so it suits related work. For unrelated work, a new one costs less.
+Each one is a real Claude Code session with its own name, such as `Shop - payments`, so it also appears in `claude -r`. It opens in a new tab in tmux, iTerm2, Windows Terminal and GNOME Terminal, and in a new window in macOS Terminal. In other terminals, Claude gives you the command.
 
-## Continue later
+If a sub session needs a permission, your main chat tells you. Claude never approves it for you.
 
-To continue the feature another day, start a **new** chat in the same project and type `continue`. Resuming the old main chat brings its whole history back.
+## How it saves tokens
 
-## How it works
+- **Fresh chats.** Every message sends the whole chat again, so a small chat is cheaper than a huge one.
+- **Reuse.** The same name continues the same sub session, so you do not pay the starting cost again.
+- **Replace when needed.** A sub session is replaced when it reaches 150k tokens, or 75k if it was not used for an hour, because continuing it would mean caching the whole chat again. The new one reads the last report.
+- **Areas, not files.** The plan lists folders such as `services/payments/`, and rules for one area go in a `CLAUDE.md` in that folder.
+- **Graphify, if you have it.** With an existing graph, Claude asks it where code is before searching.
 
-| Part | Job |
-|---|---|
-| `skills/phases/SKILL.md` | Tells the main session how to split and run a large feature |
-| `prompts/phase.md`, `prompts/task.md` | The first message of every sub session |
-| `scripts/phasekit.py` | Opens the named sessions, keeps the list, waits for them and checks their reports |
-| `SessionStart` hook | Tells a new chat which phase is next and which sub sessions exist |
-
-Everything is stored as text in your project. There is no server or database.
+## Files
 
 ```text
 .phasekit/
-  plan.md          goal, rules, phases and decisions
-  handoffs/01.md   short summary of each phase
-  results/s4.md    short report of each other task
+  plan.md          goal, rules, areas and steps
+  progress.md      where you stopped
+  results/s1.md    last report of each sub session
   sessions.json    the list of sub sessions
 ```
 
-`sessions.json` only works on your computer, so add it to `.gitignore` if you commit this folder.
+There is no server or database. If you commit this folder, leave out `sessions.json` and `notices.json`, which only work on your computer.
+
+## Settings
+
+| Environment variable | Default | Meaning |
+|---|---|---|
+| `PHASEKIT_LIMIT` | `150000` | Tokens before a chat counts as big |
+| `PHASEKIT_OPEN` | on | Set to `0` to stop opening terminal tabs |
 
 ## Limits
 
-- Phase sessions use tokens too. The benefit is that their file reads and test output are not sent again with every later message in your main chat. For small tasks this costs more than it saves.
-- Sub sessions edit your project folder directly, so each one sees the earlier work. Avoid editing the same files while one runs.
-- Sending new work to a sub session restarts it, so a tab that shows it may close. Ask Claude to open it again.
-- If you chat in a sub session yourself, the main session does not see it.
-- The script checks a summary's shape and length, not whether it is correct. Review the code.
-- Claude Code deletes old sessions after 30 days by default. The plan and summaries stay.
+- Claude decides when a project is large enough, so it can be wrong. Say "use phasekit" or "do not use phasekit" to decide yourself.
+- A plugin cannot clear your chat, so you type `/clear`.
+- Sub sessions run one at a time, because they edit the same folder.
+- One very long task can still pass the size limit. It is checked between tasks.
+- The size check and token report read Claude Code's internal transcripts, so an update can break them.
+- Claude Code deletes old sessions after 30 days by default. The plan, progress and reports stay.
 
 ## Develop
 
@@ -95,6 +98,12 @@ Everything is stored as text in your project. There is no server or database.
 claude --plugin-dir ./plugins/phasekit   # try local changes
 python3 -m unittest discover tests       # uses a fake claude, costs nothing
 claude plugin validate .
+```
+
+To compare the tokens of two folders:
+
+```bash
+python3 plugins/phasekit/scripts/token_report.py folder-one folder-two
 ```
 
 ## License
