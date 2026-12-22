@@ -27,9 +27,8 @@ if a[0] == "--bg":
     n = json.loads(box.read_text())["n"] + 1 if box.exists() else 1
     box.write_text(json.dumps({{"n": n, "states": states}}))
     if handoff is not None:
-        number = re.search(r"handoffs/(\\d\\d)\\.md`? (?:in under|again)|Fix .*handoffs/(\\d\\d)", a[-1])
-        name = number[1] or number[2]
-        Path(f".phasekit/handoffs/{{name}}.md").write_text(handoff)
+        report = re.search(r"(?:[Ww]rite|Fix) `?(\\.phasekit/\\w+/\\w+\\.md)", a[-1])[1]
+        Path(report).write_text(handoff)
     print(f"backgrounded \u00b7 abcdef{{n:02d}} \u00b7 name")
 elif a[0] == "agents":
     b = json.loads(box.read_text())
@@ -51,7 +50,7 @@ class PhasekitTest(unittest.TestCase):
         fake.write_text(FAKE, encoding="utf-8")
         fake.chmod(0o755)
         self.env = {**os.environ, "CLAUDE_PROJECT_DIR": str(self.dir),
-                    "PHASEKIT_POLL_SECONDS": "0.01", "PYTHONIOENCODING": "utf-8",
+                    "PHASEKIT_POLL_SECONDS": "0.01", "PHASEKIT_OPEN": "0", "PYTHONIOENCODING": "utf-8",
                     "PATH": f"{fake.parent}{os.pathsep}{os.environ['PATH']}"}
         self.plan = self.dir / ".phasekit/plan.md"
         self.plan.parent.mkdir()
@@ -74,7 +73,7 @@ class PhasekitTest(unittest.TestCase):
         self.steps([["working", "working", "done"], GOOD], [["done"], GOOD])
         self.assertIn("Billing - phase 1 - Models", self.run_it("start", "1"))
         self.assertIn("[~] 1.", self.plan.read_text())
-        self.assertIn("PHASE DONE", self.run_it("wait", "1"))
+        self.assertIn("DONE:", self.run_it("wait", "1"))
         self.assertIn("[x] 1.", self.plan.read_text())
         self.run_it("start", "2", "--accept-edits", "--note", "use REST")
         first, second = self.opened()
@@ -88,7 +87,7 @@ class PhasekitTest(unittest.TestCase):
     def test_bad_handoff_is_sent_back_to_the_same_session(self):
         self.steps([["done"], "## Status\ndone\n"], [["done"], GOOD])
         self.run_it("start", "1")
-        self.assertIn("PHASE DONE", self.run_it("wait", "1"))
+        self.assertIn("DONE:", self.run_it("wait", "1"))
         fix = self.opened()[1]
         self.assertEqual(fix[1:3], ["--resume", "full-id"])
         self.assertIn("missing heading", fix[-1])
@@ -96,7 +95,7 @@ class PhasekitTest(unittest.TestCase):
     def test_bad_handoff_is_sent_back_only_once(self):
         self.steps([["done"], None], [["done"], GOOD + "word " * 500])
         self.run_it("start", "1")
-        self.assertIn("BAD HANDOFF", self.run_it("wait", "1"))
+        self.assertIn("BAD REPORT", self.run_it("wait", "1"))
         self.assertEqual(len(self.opened()), 2)
         self.assertIn("[~] 1.", self.plan.read_text())
 
@@ -111,15 +110,15 @@ class PhasekitTest(unittest.TestCase):
     def test_wait_after_prompt_does_not_report_the_same_prompt(self):
         self.steps([["blocked", "blocked", "working", "done"], GOOD])
         self.run_it("start", "1")
-        self.assertIn("PHASE DONE", self.run_it("wait", "1", "--after-prompt"))
+        self.assertIn("DONE:", self.run_it("wait", "1", "--after-prompt"))
 
     def test_question_then_answer_uses_the_same_session(self):
         self.steps([["done"], GOOD.replace("done", "blocked")], [["done"], GOOD])
         self.run_it("start", "1")
-        self.assertIn("PHASE BLOCKED", self.run_it("wait", "1"))
+        self.assertIn("BLOCKED", self.run_it("wait", "1"))
         self.assertIn("[~] 1.", self.plan.read_text())
         self.run_it("send", "1", "yes, partial refunds")
-        self.assertIn("PHASE DONE", self.run_it("wait", "1"))
+        self.assertIn("DONE:", self.run_it("wait", "1"))
         self.assertEqual(self.opened()[1][1:3], ["--resume", "full-id"])
 
     def test_crashed_session_is_reported(self):
@@ -132,6 +131,45 @@ class PhasekitTest(unittest.TestCase):
         self.assertIn("phase 1 is not done", self.run_it("start", "2", ok=False))
         self.run_it("start", "1")
         self.assertIn("in progress", self.run_it("start", "1", ok=False))
+
+    def test_task_session_without_a_plan(self):
+        self.plan.unlink()
+        self.steps([["done"], GOOD])
+        self.assertIn("Started s1: Write docs", self.run_it("new", "Write docs", "Document the API"))
+        self.assertIn("DONE: s1", self.run_it("wait", "s1"))
+        self.assertIn("Document the API", self.opened()[0][-1])
+
+    def test_list_and_reuse_after_the_feature_is_archived(self):
+        self.steps([["done"], GOOD], [["done"], GOOD], [["done"], GOOD])
+        self.run_it("start", "1")
+        self.run_it("wait", "1")
+        self.plan.write_text(PLAN.replace("Billing", "Search"))
+        self.run_it("start", "1")
+        out = self.run_it("list")
+        self.assertIn("s1   closed   Billing - phase 1 - Models", out)
+        self.assertIn("s2   done     Search - phase 1 - Models", out)
+        self.run_it("wait", "1")
+        self.run_it("send", "s1", "add refunds")
+        self.assertIn("DONE: s1", self.run_it("wait", "s1"))
+        self.assertTrue((self.dir / ".phasekit/results/s1.md").exists())
+        self.assertIn("[x] 1.", self.plan.read_text())
+
+    def test_reads_the_list_from_version_0_2(self):
+        self.steps([["done"], GOOD])
+        (self.dir / ".phasekit/sessions.json").write_text(json.dumps({"1": {
+            "name": "Old", "id": "abc", "session_id": "full-id", "accept_edits": False}}))
+        self.run_it("send", "1", "more")
+        self.assertIn("DONE: s1", self.run_it("wait", "1"))
+
+    def test_open_prints_a_command_when_no_tab_is_possible(self):
+        self.steps([["done"], GOOD])
+        self.run_it("start", "1")
+        for name in ("TMUX", "TERM_PROGRAM", "WT_SESSION", "GNOME_TERMINAL_SCREEN"):
+            self.env.pop(name, None)
+        self.assertIn("claude attach abcdef01", self.run_it("open", "1"))
+
+    def test_unknown_session(self):
+        self.assertIn("no sub session", self.run_it("send", "s9", "x", ok=False))
 
     def test_note_for_a_new_chat(self):
         note = json.loads(self.run_it("note"))["hookSpecificOutput"]["additionalContext"]
