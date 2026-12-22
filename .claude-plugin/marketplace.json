@@ -6,7 +6,7 @@
     {
       "name": "phasekit",
       "source": "./plugins/phasekit",
-      "description": "Splits a large feature into phases and runs each one in its own context"
+      "description": "Splits a large feature into phases and runs each one in its own named session"
     }
   ]
 }
