@@ -1,6 +1,6 @@
 {
   "name": "phasekit",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Splits a large feature into phases and runs each one in its own named session, so the main chat stays small",
   "author": { "name": "charanbj10" },
   "repository": "https://github.com/charanbj10/phasekit"
