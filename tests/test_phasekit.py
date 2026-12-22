@@ -17,11 +17,14 @@ GOOD = ("## Status\ndone\n## Done\nx\n## Decisions\nx\n"
 FAKE = f"""#!{sys.executable}
 import json, re, sys
 from pathlib import Path
+import os
 a = sys.argv[1:]
+assert os.environ["CLAUDE_CODE_FORCE_SESSION_PERSISTENCE"] == "1"
 with open("calls.jsonl", "a") as f: f.write(json.dumps(a) + "\\n")
 box = Path("box.json")
 if a[0] == "--bg":
     steps = json.loads(Path("steps.json").read_text())
+    if not steps: sys.exit("no session for you")
     states, handoff = steps.pop(0)
     Path("steps.json").write_text(json.dumps(steps))
     n = json.loads(box.read_text())["n"] + 1 if box.exists() else 1
@@ -59,9 +62,9 @@ class PhasekitTest(unittest.TestCase):
     def steps(self, *steps):
         (self.dir / "steps.json").write_text(json.dumps(steps))
 
-    def run_it(self, *args, ok=True):
-        r = subprocess.run([sys.executable, SCRIPT, *args], cwd=self.dir, text=True,
-                           capture_output=True, env=self.env, timeout=20)
+    def run_it(self, *args, ok=True, stdin="", cwd=None):
+        r = subprocess.run([sys.executable, SCRIPT, *args], cwd=cwd or self.dir, text=True,
+                           input=stdin, capture_output=True, env=self.env, timeout=20)
         self.assertEqual(r.returncode == 0, ok, r.stdout + r.stderr)
         return r.stdout + r.stderr
 
@@ -167,6 +170,39 @@ class PhasekitTest(unittest.TestCase):
         for name in ("TMUX", "TERM_PROGRAM", "WT_SESSION", "GNOME_TERMINAL_SCREEN"):
             self.env.pop(name, None)
         self.assertIn("claude attach abcdef01", self.run_it("open", "1"))
+
+    def test_failed_send_keeps_the_last_report(self):
+        self.steps([["done"], GOOD])
+        self.run_it("start", "1")
+        self.run_it("wait", "1")
+        self.run_it("send", "1", "more", ok=False)
+        self.assertEqual((self.dir / ".phasekit/handoffs/01.md").read_text(), GOOD)
+        self.assertIn("[x] 1.", self.plan.read_text())
+
+    def test_old_session_does_not_touch_a_new_feature_with_the_same_name(self):
+        self.steps(*[[["done"], GOOD]] * 3)
+        for _ in range(2):
+            self.plan.write_text(PLAN)
+            self.run_it("start", "1")
+            self.run_it("wait", "1")
+        self.run_it("send", "s1", "old work")
+        self.assertIn("[x] 1.", self.plan.read_text())
+        self.assertTrue((self.dir / ".phasekit/handoffs/01.md").exists())
+        self.assertTrue((self.dir / ".phasekit/results/s1.md").exists())
+
+    def test_works_from_a_subfolder(self):
+        self.steps([["done"], GOOD])
+        self.run_it("start", "1")
+        del self.env["CLAUDE_PROJECT_DIR"]
+        (self.dir / "src").mkdir()
+        self.assertIn("s1", self.run_it("list", cwd=self.dir / "src"))
+
+    def test_text_from_stdin_is_not_changed(self):
+        self.steps([["done"], GOOD], [["done"], GOOD])
+        text = 'price is $5, run `make`, say "hi"'
+        self.run_it("new", "Docs", "-", stdin=text)
+        self.run_it("send", "s1", "-", stdin=text)
+        self.assertTrue(all(text in call[-1] for call in self.opened()))
 
     def test_unknown_session(self):
         self.assertIn("no sub session", self.run_it("send", "s9", "x", ok=False))
