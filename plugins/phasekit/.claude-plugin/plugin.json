@@ -1,0 +1,7 @@
+{
+  "name": "phasekit",
+  "version": "0.1.0",
+  "description": "Splits a large feature into phases and runs each one in its own context, so the main chat stays small",
+  "author": { "name": "charanbj10" },
+  "repository": "https://github.com/charanbj10/phasekit"
+}
