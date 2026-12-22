@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
-"""phasekit: runs work in named Claude Code sub sessions and keeps a list of them.
+"""phasekit: keeps very large projects going across many Claude Code sessions.
 
-  start N [--accept-edits] [--note TEXT]    open the sub session for phase N
-  new TITLE TASK [--accept-edits]           open a sub session for any other task
-  wait WHICH [--after-prompt]               wait for it, check and print its report
-  send WHICH TEXT                           continue the same sub session
-  open WHICH                                show it in a new terminal tab
-  list                                      show every sub session of this project
-  note                                      SessionStart hook: tell Claude what exists
+  run NAME TASK [--accept-edits] [--fresh | --keep]
+                              give a task to the sub session NAME and wait for its report
+  wait NAME [--after-prompt]  wait again, for example after a permission prompt
+  open NAME                   show it in a new terminal tab
+  list                        every sub session, with its state and size
+  usage                       tokens used by every session of this project
 
-WHICH is a phase number of the current feature (1) or a name from the list (s4).
-TEXT and TASK can be "-" to read them from stdin.
+`run` continues the sub session NAME if it exists, and creates it if not. It starts a
+new one when continuing would cost more. TASK can be "-" to read it from stdin.
+NAME can also be a reference from the list, such as s4.
+
+Hooks: `note` tells a new chat where the project stands, `size` warns about a big chat.
 """
 import argparse
 import json
@@ -22,6 +24,7 @@ import sys
 import time
 from pathlib import Path
 
+import token_report
 
 
 def find_project():
@@ -40,15 +43,16 @@ def find_project():
 PROJECT = find_project()
 ROOT = PROJECT / ".phasekit"
 PLAN = ROOT / "plan.md"
+PROGRESS = ROOT / "progress.md"
 SESSIONS = ROOT / "sessions.json"
-PROMPTS = Path(__file__).resolve().parents[1] / "prompts"
-MAX_WORDS = 400
+NOTICES = ROOT / "notices.json"
+PROMPT = Path(__file__).resolve().parents[1] / "prompts" / "task.md"
+MAX_WORDS = 300
 SECTIONS = ["## Status", "## Done", "## Decisions", "## Files changed", "## Open issues"]
-PHASE = re.compile(r"^- \[([ ~x])\] (\d+)\. (.+)$")
-STATES = {" ": "todo", "~": "in progress", "x": "done"}
 POLL_SECONDS = float(os.environ.get("PHASEKIT_POLL_SECONDS", "5"))
+CACHE_SECONDS = 3600  # after about an hour, Claude must cache the whole chat again
 # Sub sessions build on each other's files, so they must share one folder.
-SETTINGS = json.dumps({"worktree": {"bgIsolation": "none"}})
+SETTINGS = json.dumps({"worktree": {"bgIsolation": "none"}, "env": {"PHASEKIT_SUB": "1"}})
 
 
 def fail(message):
@@ -59,31 +63,12 @@ def read_text(value):
     return sys.stdin.read().strip() if value == "-" else value
 
 
-# --- plan -------------------------------------------------------------------
-
-def read_plan():
-    """Return (feature name, {number: (mark, title)}), or (None, {}) without a plan."""
-    if not PLAN.exists():
-        return None, {}
-    lines = PLAN.read_text(encoding="utf-8").splitlines()
-    feature = next((line[2:].strip() for line in lines if line.startswith("# ")), "feature")
-    found = (PHASE.match(line.rstrip()) for line in lines)
-    return feature, {int(m[2]): (m[1], m[3]) for m in found if m}
-
-
-def in_current_plan(session):
-    """False for older features, also when the new one has the same name."""
-    feature, phases = read_plan()
-    if session["feature"] != feature or session["phase"] not in phases:
-        return False
-    return find_session(str(session["phase"]))["ref"] == session["ref"]
-
-
-def mark_phase(session, mark):
-    if in_current_plan(session):
-        text = PLAN.read_text(encoding="utf-8")
-        PLAN.write_text(re.sub(rf"(?m)^- \[[ ~x]\] {session['phase']}\. ",
-                               f"- [{mark}] {session['phase']}. ", text), encoding="utf-8")
+def size_limit():
+    """Largest context, in tokens, before a fresh session is the better choice."""
+    try:
+        return int(os.environ.get("PHASEKIT_LIMIT", "150000"))
+    except ValueError:
+        fail("PHASEKIT_LIMIT must be a whole number of tokens, such as 150000")
 
 
 # --- the list of sub sessions -----------------------------------------------
@@ -93,9 +78,7 @@ def load_sessions():
         return []
     data = json.loads(SESSIONS.read_text(encoding="utf-8"))
     if isinstance(data, dict):  # written by phasekit 0.2
-        feature, _ = read_plan()
-        data = [{**s, "ref": f"s{i}", "feature": feature, "phase": int(number),
-                 "report": f".phasekit/handoffs/{int(number):02d}.md"}
+        data = [{**s, "ref": f"s{i}", "report": f".phasekit/handoffs/{int(number):02d}.md"}
                 for i, (number, s) in enumerate(data.items(), 1)]
     return data
 
@@ -107,16 +90,22 @@ def save_session(session):
     SESSIONS.write_text(json.dumps(sessions, indent=2) + "\n", encoding="utf-8")
 
 
-def find_session(which):
-    sessions = load_sessions()
-    if which.isdigit():
-        feature, _ = read_plan()
-        found = [s for s in sessions if s["feature"] == feature and s["phase"] == int(which)]
-    else:
-        found = [s for s in sessions if s["ref"] == which]
-    if not found:
-        fail(f"no sub session \"{which}\". Run: list")
-    return found[-1]
+def tidy(name):
+    return " ".join(name.split())[:80]
+
+
+def find_session(name):
+    """Return the newest sub session with this name or reference, or None."""
+    wanted = tidy(name).casefold()
+    found = [s for s in load_sessions() if wanted in (s["ref"], s["name"].casefold())]
+    return found[-1] if found else None
+
+
+def require_session(name):
+    session = find_session(name)
+    if not session:
+        fail(f"no sub session \"{name}\". Run: list")
+    return session
 
 
 # --- Claude Code ------------------------------------------------------------
@@ -157,35 +146,43 @@ def remember_full_id(session, row):
         save_session(session)
 
 
-def create(session, prompt):
-    """Open a new sub session, add it to the list and show it in a tab."""
-    report = PROJECT / session["report"]
-    report.parent.mkdir(parents=True, exist_ok=True)
-    report.unlink(missing_ok=True)
+def full_id(session):
+    if not session["session_id"]:
+        remember_full_id(session, running_sessions().get(session["id"], {}))
+    return session["session_id"]
+
+
+def start_session(session, prompt):
     session["id"] = open_in_background(["--name", session["name"]], prompt,
                                        session["accept_edits"])
     session["session_id"] = None
     save_session(session)
-    mark_phase(session, "~")
-    print(f"Started {session['ref']}: {session['name']}")
+    print(f"Started {session['ref']}: {session['name']}", flush=True)
     if os.environ.get("PHASEKIT_OPEN") != "0":
         show(session, f"claude attach {session['id']}")
 
 
-def next_ref():
-    return f"s{max((int(s['ref'][1:]) for s in load_sessions()), default=0) + 1}"
-
-
 def continue_session(session, text):
-    session_id = session["session_id"] or running_sessions().get(session["id"], {}).get("sessionId")
+    session_id = full_id(session)
     if not session_id:
         fail(f"cannot find \"{session['name']}\". Look for it in: claude -r")
     # A session that is still open must be stopped, or resuming would make a copy.
     claude("stop", session["id"])
     session["id"] = open_in_background(["--resume", session_id], text,
                                        session["accept_edits"])
-    session["session_id"] = session_id
     save_session(session)
+    print(f"Continued {session['ref']}: {session['name']}", flush=True)
+
+
+def why_fresh(session):
+    """Return why a new session is the better choice, or None to continue this one."""
+    size, last_used = token_report.context_size(full_id(session))
+    if size >= size_limit():
+        return f"it is big ({size // 1000}k tokens)"
+    # Once the cache has expired, continuing means paying for the whole chat again.
+    if size >= size_limit() // 2 and time.time() - last_used > CACHE_SECONDS:
+        return f"it is {size // 1000}k tokens and has not been used for over an hour"
+    return None
 
 
 # --- terminal tabs ----------------------------------------------------------
@@ -258,35 +255,53 @@ def check_report(session):
 
 # --- commands ---------------------------------------------------------------
 
-def cmd_start(args):
-    feature, phases = read_plan()
-    number = args.number
-    if number not in phases:
-        fail(f"phase {number} is not in {PLAN}")
-    mark, title = phases[number]
-    if mark != " ":
-        fail(f"phase {number} is {STATES[mark]}. To continue it: send {number} \"message\"")
-    unfinished = [n for n, (m, _) in phases.items() if n < number and m != "x"]
-    if unfinished:
-        fail(f"phase {unfinished[0]} is not done yet")
-    note = read_text(args.note)
-    report = f".phasekit/handoffs/{number:02d}.md"
-    previous = f" and `.phasekit/handoffs/{number - 1:02d}.md`" if number > 1 else ""
-    prompt = (PROMPTS / "phase.md").read_text(encoding="utf-8").format(
-        number=number, feature=feature, title=title, previous=previous, report=report,
-        max_words=MAX_WORDS, extra=f"\nFrom the user: {note}" if note else "")
-    create({"ref": next_ref(), "name": f"{feature[:40]} - phase {number} - {title[:40]}",
-            "feature": feature, "phase": number, "report": report,
-            "accept_edits": args.accept_edits}, prompt)
+def cmd_run(args):
+    name, task = tidy(args.name), read_text(args.task)
+    if not name or not task:
+        fail("give a name and a task")
+    old = find_session(name)
+    states = {i: row.get("state", "working") for i, row in running_sessions().items()}
+    busy = next((s for s in load_sessions() if states.get(s["id"]) in ("working", "blocked")), None)
+    if busy:
+        fail(f"{busy['ref']} \"{busy['name']}\" is still {states[busy['id']]}. Sub sessions share "
+             f"the project files, so finish it first: wait {busy['ref']}")
 
+    reason = None
+    if old and not args.keep:
+        reason = "you asked for a new one" if args.fresh else why_fresh(old)
+    if old and not reason:
+        if args.accept_edits:
+            old["accept_edits"] = True
+        report = PROJECT / old["report"]
+        report.parent.mkdir(parents=True, exist_ok=True)
+        last_report = report.read_text(encoding="utf-8") if report.exists() else None
+        report.unlink(missing_ok=True)
+        try:
+            continue_session(old, f"New task from the main session:\n\n{task}\n\nWhen finished, "
+                             f"write {old['report']} in the same shape as before: "
+                             f"{', '.join(SECTIONS)}. Keep it under {MAX_WORDS} words.")
+        except SystemExit:
+            if last_report is not None:  # nothing was sent, so keep the last report
+                report.write_text(last_report, encoding="utf-8")
+            raise
+        return finish(old)
 
-def cmd_new(args):
-    ref = next_ref()
-    report = f".phasekit/results/{ref}.md"
-    prompt = (PROMPTS / "task.md").read_text(encoding="utf-8").format(
-        title=args.title, task=read_text(args.task), report=report, max_words=MAX_WORDS)
-    create({"ref": ref, "name": args.title[:80], "feature": None, "phase": None,
-            "report": report, "accept_edits": args.accept_edits}, prompt)
+    ref = f"s{max((int(s['ref'][1:]) for s in load_sessions()), default=0) + 1}"
+    session = {"ref": ref, "name": old["name"] if old else name,
+               "report": f".phasekit/results/{ref}.md", "accept_edits": args.accept_edits}
+    earlier = ""
+    if old:
+        print(f"New session for \"{old['name']}\", because {reason}.", flush=True)
+        if (PROJECT / old["report"]).exists():
+            earlier = (f"\nAn earlier session did the previous work in this area. "
+                       f"Its last report is `{old['report']}`.")
+    if PLAN.exists():
+        earlier += "\nThe project's goal, rules and areas are in `.phasekit/plan.md`."
+    (PROJECT / session["report"]).parent.mkdir(parents=True, exist_ok=True)
+    start_session(session, PROMPT.read_text(encoding="utf-8").format(
+        title=session["name"], task=task, earlier=earlier, report=session["report"],
+        max_words=MAX_WORDS))
+    return finish(session)
 
 
 def wait_until_idle(session, skip_blocked):
@@ -302,12 +317,12 @@ def wait_until_idle(session, skip_blocked):
         time.sleep(POLL_SECONDS)
 
 
-def cmd_wait(args):
-    session = find_session(args.which)
+def finish(session, after_prompt=False):
+    """Wait for the session, check its report and print the result."""
     label = f"{session['ref']} \"{session['name']}\""
     asked_to_fix = False
     while True:
-        row = wait_until_idle(session, args.after_prompt and not asked_to_fix)
+        row = wait_until_idle(session, after_prompt and not asked_to_fix)
         status, problems = check_report(session)
         if not problems:
             break
@@ -324,43 +339,22 @@ def cmd_wait(args):
             return
         asked_to_fix = True
         continue_session(session, f"Fix {session['report']}: " + "; ".join(problems))
-    if status == "done":
-        mark_phase(session, "x")
     print(("DONE: " if status == "done" else "BLOCKED, it has a question: ") + label
           + "\n\n" + (PROJECT / session["report"]).read_text(encoding="utf-8"))
 
 
-def cmd_send(args):
-    session = find_session(args.which)
-    if session["phase"] and not in_current_plan(session):
-        # An older feature: its handoffs were archived, so report somewhere else.
-        session["report"] = f".phasekit/results/{session['ref']}.md"
-    text = (f"Message from the main session:\n\n{read_text(args.text)}\n\n"
-            f"When finished, write {session['report']} in the same shape as before: "
-            f"{', '.join(SECTIONS)}.")
-    report = PROJECT / session["report"]
-    report.parent.mkdir(parents=True, exist_ok=True)
-    old_report = report.read_text(encoding="utf-8") if report.exists() else None
-    report.unlink(missing_ok=True)
-    try:
-        continue_session(session, text)
-    except SystemExit:
-        if old_report is not None:  # nothing was sent, so keep the last report
-            report.write_text(old_report, encoding="utf-8")
-        raise
-    mark_phase(session, "~")
-    print(f"Sent to {session['ref']}: {session['name']}\n"
-          f"To see it: open {session['ref']}")
+def cmd_wait(args):
+    finish(require_session(args.name), args.after_prompt)
 
 
 def cmd_open(args):
-    session = find_session(args.which)
-    row = running_sessions().get(session["id"])
-    remember_full_id(session, row or {})
-    if not row and not session["session_id"]:
+    session = require_session(args.name)
+    if session["id"] in running_sessions():
+        show(session, f"claude attach {session['id']}")
+    elif session["session_id"]:
+        show(session, f"claude --resume {session['session_id']}")
+    else:
         fail(f"cannot find \"{session['name']}\". Look for it in: claude -r")
-    show(session, f"claude attach {session['id']}" if row
-         else f"claude --resume {session['session_id']}")
 
 
 def cmd_list(_args):
@@ -372,26 +366,58 @@ def cmd_list(_args):
     for session in sessions:
         row = running.get(session["id"], {})
         remember_full_id(session, row)
-        print(f"{session['ref']:<5}{row.get('state', 'closed'):<9}{session['name']}")
+        size, _ = token_report.context_size(session["session_id"])
+        print(f"{session['ref']:<5}{row.get('state', 'closed'):<9}"
+              f"{f'{size // 1000}k' if size else '-':>6}  {session['name']}")
+
+
+def cmd_usage(_args):
+    token_report.report([str(PROJECT)])
+
+
+# --- hooks ------------------------------------------------------------------
+
+def is_sub_session(event):
+    return (os.environ.get("PHASEKIT_SUB") == "1"
+            or event.get("session_id") in [s["session_id"] for s in load_sessions()])
 
 
 def cmd_note(_args):
+    """SessionStart: tell a new chat where the project stands."""
+    if not ROOT.is_dir() or is_sub_session(json.loads(sys.stdin.read() or "{}")):
+        return
     parts = []
-    feature, phases = read_plan()
-    if any(mark != "x" for mark, _ in phases.values()):
-        lines = [f"{n}. {t[:100]} ({STATES[m]})" for n, (m, t) in list(phases.items())[:30]]
-        parts.append(f"This project has an unfinished feature, \"{feature[:100]}\":\n"
-                     + "\n".join(lines))
+    if PROGRESS.exists():
+        text = PROGRESS.read_text(encoding="utf-8").strip()
+        parts.append("Saved progress (.phasekit/progress.md):\n" + text[:3000])
+    elif PLAN.exists():
+        parts.append("This project has a plan in .phasekit/plan.md.")
     sessions = load_sessions()
     if sessions:
-        lines = [f"{s['ref']} {s['name']}" for s in sessions[-10:]]
-        parts.append(f"It has {len(sessions)} saved sub sessions. The latest:\n" + "\n".join(lines))
+        names = list(dict.fromkeys(s["name"] for s in reversed(sessions)))[:10]
+        parts.append("Sub sessions that can be reused: " + "; ".join(names))
     if parts:
-        parts.append("Use the phasekit:phases skill if the user wants to continue the feature or "
-                     "use a sub session. If they ask for something else, or you are a sub session "
-                     "yourself, ignore this note.")
-        print(json.dumps({"hookSpecificOutput": {"hookEventName": "SessionStart",
-                                                 "additionalContext": "phasekit: " + "\n\n".join(parts)}}))
+        parts.append("Use this only if the user continues that work. Answer questions and do small "
+                     "tasks directly, without phasekit.")
+        print(json.dumps({"hookSpecificOutput": {
+            "hookEventName": "SessionStart",
+            "additionalContext": "phasekit: " + "\n\n".join(parts)}}))
+
+
+def cmd_size(_args):
+    """UserPromptSubmit: warn the user, not Claude, when a project chat gets big."""
+    event = json.loads(sys.stdin.read() or "{}")
+    if not PLAN.exists() or is_sub_session(event):
+        return
+    size, _ = token_report.context_size_of(event.get("transcript_path"))
+    notices = json.loads(NOTICES.read_text(encoding="utf-8")) if NOTICES.exists() else {}
+    last = notices.get(event.get("session_id"), 0)
+    if size < size_limit() or size < last + 50_000:  # remind again only after real growth
+        return
+    NOTICES.write_text(json.dumps({event.get("session_id"): size}), encoding="utf-8")
+    print(json.dumps({"systemMessage":
+                      f"phasekit: this chat is {size // 1000}k tokens. At a good stopping point, say "
+                      "\"save progress\", then type /clear and \"continue\"."}))
 
 
 def main():
@@ -404,23 +430,20 @@ def main():
         p.set_defaults(func=func)
         return p
 
-    p = command("start", cmd_start)
-    p.add_argument("number", type=int)
-    p.add_argument("--accept-edits", action="store_true")
-    p.add_argument("--note", default="")
-    p = command("new", cmd_new)
-    p.add_argument("title")
+    p = command("run", cmd_run)
+    p.add_argument("name")
     p.add_argument("task")
     p.add_argument("--accept-edits", action="store_true")
+    which = p.add_mutually_exclusive_group()
+    which.add_argument("--fresh", action="store_true", help="always start a new session")
+    which.add_argument("--keep", action="store_true", help="always continue the old session")
     p = command("wait", cmd_wait)
-    p.add_argument("which")
+    p.add_argument("name")
     p.add_argument("--after-prompt", action="store_true")
-    p = command("send", cmd_send)
-    p.add_argument("which")
-    p.add_argument("text")
-    command("open", cmd_open).add_argument("which")
-    command("list", cmd_list)
-    command("note", cmd_note)
+    command("open", cmd_open).add_argument("name")
+    for name, func in (("list", cmd_list), ("usage", cmd_usage),
+                       ("note", cmd_note), ("size", cmd_size)):
+        command(name, func)
     args = parser.parse_args()
     args.func(args)
 
