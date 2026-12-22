@@ -5,20 +5,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/phasekit.py\"",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/scripts/phasekit.py\" note",
             "timeout": 10
-          }
-        ]
-      }
-    ],
-    "SubagentStop": [
-      {
-        "matcher": "^phasekit:phase-worker$",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/phasekit.py\"",
-            "timeout": 20
           }
         ]
       }
