@@ -4,7 +4,7 @@ A Claude Code plugin that builds large features in **sub sessions**, so your mai
 
 Ask for a big feature as you normally would. Claude splits it into phases and opens a real, named Claude Code session for each one. Only a short summary comes back to your main chat.
 
-**Status: early version (0.3.0).** Token savings have not been measured yet.
+**Status: early version (0.3.1).** Token savings have not been measured yet.
 
 ## Install
 
