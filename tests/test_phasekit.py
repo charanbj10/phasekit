@@ -30,7 +30,7 @@ if a[0] == "--bg":
     full = a[a.index("--resume") + 1] if "--resume" in a else f"full-{{n}}"
     box.write_text(json.dumps({{"n": n, "states": states, "full": full}}))
     if report is not None:
-        path = re.search(r"(?:[Ww]rite|Fix) `?(\\.phasekit/\\w+/\\w+\\.md)", a[-1])[1]
+        path = re.search(r"(?:[Ww]rite|Fix) `?(\\.phasekit/\\w+/[\\w-]+\\.md)", a[-1])[1]
         Path(path).write_text(report)
     print(f"backgrounded \u00b7 abcdef{{n:02d}} \u00b7 name")
 elif a[0] == "agents" and box.exists():
@@ -108,8 +108,30 @@ class PhasekitTest(unittest.TestCase):
     def test_big_session_is_replaced_and_knows_the_last_report(self):
         call = self.run_again_after(160_000, 0)
         self.assertEqual(call[1:3], ["--name", "Pay"])
-        self.assertIn(".phasekit/results/s1.md", call[-1])
-        self.assertTrue((self.root / "results/s1.md").exists())
+        self.assertIn(".phasekit/results/pay-previous.md", call[-1])
+        names = sorted(p.name for p in (self.root / "results").iterdir())
+        self.assertEqual(names, ["pay-previous.md", "pay.md"])
+
+    def test_old_report_is_not_taken_for_the_new_session(self):
+        self.steps([["done"], GOOD], [["failed"], None])
+        self.call("run", "Pay", "one")
+        self.assertIn("STOPPED", self.call("run", "Pay", "two", "--fresh"))
+
+    def test_last_report_survives_a_failed_replacement(self):
+        self.steps([["done"], GOOD])
+        self.call("run", "Pay", "one")
+        self.call("run", "Pay", "two", "--fresh", ok=False)
+        self.steps([["done"], GOOD])
+        self.call("run", "Pay", "two", "--fresh")
+        self.assertIn("pay-previous.md", self.opened()[-1][-1])
+
+    def test_report_is_named_after_the_session(self):
+        self.steps(*[[["done"], GOOD]] * 4)
+        for name in ("Shop - Payments", "Shop/payments", "../../Etc", "भुगतान"):
+            self.call("run", name, "x")
+        names = {p.name for p in (self.root / "results").iterdir()}
+        self.assertEqual(len(names), 4)
+        self.assertLessEqual({"shop-payments.md", "shop-payments-s2.md", "etc.md"}, names)
 
     def test_medium_session_is_kept_while_the_cache_is_warm(self):
         self.assertEqual(self.run_again_after(100_000, 0)[1], "--resume")
@@ -138,7 +160,7 @@ class PhasekitTest(unittest.TestCase):
     def test_wait_after_prompt_does_not_repeat_the_same_prompt(self):
         self.steps([["blocked", "blocked", "blocked", "working", "done"], None])
         self.assertIn("NEEDS USER", self.call("run", "Pay", "one"))
-        (self.root / "results/s1.md").write_text(GOOD)
+        (self.root / "results/pay.md").write_text(GOOD)
         self.assertIn("DONE", self.call("wait", "pay", "--after-prompt"))
 
     def test_bad_report_is_sent_back_only_once(self):
@@ -161,7 +183,7 @@ class PhasekitTest(unittest.TestCase):
         self.steps([["done"], GOOD])
         self.call("run", "Pay", "one")
         self.call("run", "Pay", "two", ok=False)
-        self.assertEqual((self.root / "results/s1.md").read_text(), GOOD)
+        self.assertEqual((self.root / "results/pay.md").read_text(), GOOD)
 
     def test_text_from_stdin_is_not_changed(self):
         self.steps([["done"], GOOD], [["done"], GOOD])
