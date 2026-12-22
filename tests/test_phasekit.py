@@ -4,20 +4,19 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
 SCRIPT = Path(__file__).resolve().parents[1] / "plugins/phasekit/scripts/phasekit.py"
-PLAN = "# Billing\n\n## Phases\n- [ ] 1. Models\n- [ ] 2. API\n"
 GOOD = ("## Status\ndone\n## Done\nx\n## Decisions\nx\n"
         "## Files changed\nx\n## Open issues\nnone\n")
 
 # Each `--bg` call plays the next step of steps.json:
-# [states that `claude agents` reports in turn, handoff text to write or null]
+# [states that `claude agents` reports in turn, report text to write or null]
 FAKE = f"""#!{sys.executable}
-import json, re, sys
+import json, os, re, sys
 from pathlib import Path
-import os
 a = sys.argv[1:]
 assert os.environ["CLAUDE_CODE_FORCE_SESSION_PERSISTENCE"] == "1"
 with open("calls.jsonl", "a") as f: f.write(json.dumps(a) + "\\n")
@@ -25,20 +24,23 @@ box = Path("box.json")
 if a[0] == "--bg":
     steps = json.loads(Path("steps.json").read_text())
     if not steps: sys.exit("no session for you")
-    states, handoff = steps.pop(0)
+    states, report = steps.pop(0)
     Path("steps.json").write_text(json.dumps(steps))
     n = json.loads(box.read_text())["n"] + 1 if box.exists() else 1
-    box.write_text(json.dumps({{"n": n, "states": states}}))
-    if handoff is not None:
-        report = re.search(r"(?:[Ww]rite|Fix) `?(\\.phasekit/\\w+/\\w+\\.md)", a[-1])[1]
-        Path(report).write_text(handoff)
+    full = a[a.index("--resume") + 1] if "--resume" in a else f"full-{{n}}"
+    box.write_text(json.dumps({{"n": n, "states": states, "full": full}}))
+    if report is not None:
+        path = re.search(r"(?:[Ww]rite|Fix) `?(\\.phasekit/\\w+/\\w+\\.md)", a[-1])[1]
+        Path(path).write_text(report)
     print(f"backgrounded \u00b7 abcdef{{n:02d}} \u00b7 name")
-elif a[0] == "agents":
+elif a[0] == "agents" and box.exists():
     b = json.loads(box.read_text())
     state = b["states"].pop(0) if len(b["states"]) > 1 else b["states"][0]
     box.write_text(json.dumps(b))
-    print(json.dumps([{{"id": "other", "state": "working"}},
-        {{"id": f"abcdef{{b['n']:02d}}", "sessionId": "full-id", "state": state, "waitingFor": "permission prompt"}}]))
+    print(json.dumps([{{"id": "other", "state": "working"}}, {{"id": f"abcdef{{b['n']:02d}}",
+        "sessionId": b["full"], "state": state, "waitingFor": "permission prompt"}}]))
+elif a[0] == "agents":
+    print("[]")
 """
 
 
@@ -47,173 +49,190 @@ class PhasekitTest(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.dir = Path(tmp.name)
+        self.dir = Path(tmp.name).resolve()
         fake = self.dir / "bin/claude"
         fake.parent.mkdir()
         fake.write_text(FAKE, encoding="utf-8")
         fake.chmod(0o755)
+        self.root = self.dir / ".phasekit"
         self.env = {**os.environ, "CLAUDE_PROJECT_DIR": str(self.dir),
-                    "PHASEKIT_POLL_SECONDS": "0.01", "PHASEKIT_OPEN": "0", "PYTHONIOENCODING": "utf-8",
+                    "CLAUDE_CONFIG_DIR": str(self.dir / "cfg"), "PYTHONIOENCODING": "utf-8",
+                    "PHASEKIT_POLL_SECONDS": "0.01", "PHASEKIT_OPEN": "0",
                     "PATH": f"{fake.parent}{os.pathsep}{os.environ['PATH']}"}
-        self.plan = self.dir / ".phasekit/plan.md"
-        self.plan.parent.mkdir()
-        self.plan.write_text(PLAN)
+        self.env.pop("PHASEKIT_SUB", None)
+        self.env.pop("PHASEKIT_LIMIT", None)
 
     def steps(self, *steps):
         (self.dir / "steps.json").write_text(json.dumps(steps))
 
-    def run_it(self, *args, ok=True, stdin="", cwd=None):
+    def call(self, *args, ok=True, stdin="", cwd=None, **env):
         r = subprocess.run([sys.executable, SCRIPT, *args], cwd=cwd or self.dir, text=True,
-                           input=stdin, capture_output=True, env=self.env, timeout=20)
+                           input=stdin, capture_output=True, env={**self.env, **env}, timeout=20)
         self.assertEqual(r.returncode == 0, ok, r.stdout + r.stderr)
         return r.stdout + r.stderr
 
     def opened(self):
-        calls = [json.loads(l) for l in (self.dir / "calls.jsonl").read_text().splitlines()]
+        calls = [json.loads(line) for line in (self.dir / "calls.jsonl").read_text().splitlines()]
         return [c for c in calls if c[0] == "--bg"]
 
-    def test_two_phases_get_two_named_sessions(self):
-        self.steps([["working", "working", "done"], GOOD], [["done"], GOOD])
-        self.assertIn("Billing - phase 1 - Models", self.run_it("start", "1"))
-        self.assertIn("[~] 1.", self.plan.read_text())
-        self.assertIn("DONE:", self.run_it("wait", "1"))
-        self.assertIn("[x] 1.", self.plan.read_text())
-        self.run_it("start", "2", "--accept-edits", "--note", "use REST")
+    def transcript(self, session_id, size, hours_ago=0):
+        path = self.dir / "cfg/projects/x" / f"{session_id}.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"cwd": str(self.dir), "message": {
+            "id": f"m-{session_id}", "model": "claude-opus-5-6",
+            "usage": {"input_tokens": size, "output_tokens": 0}}}) + "\n")
+        then = time.time() - hours_ago * 3600
+        os.utime(path, (then, then))
+        return str(path)
+
+    # sub sessions
+
+    def test_same_name_continues_the_same_session(self):
+        self.steps([["working", "done"], GOOD], [["done"], GOOD])
+        self.assertIn("DONE: s1", self.call("run", "Shop - payments", "gateway"))
+        self.assertIn("DONE: s1", self.call("run", "shop -  Payments", "refunds"))
         first, second = self.opened()
-        self.assertEqual(second[1:3], ["--name", "Billing - phase 2 - API"])
-        self.assertIn("handoffs/01.md", second[-1])
-        self.assertIn("use REST", second[-1])
-        self.assertIn("acceptEdits", second)
-        self.assertNotIn("acceptEdits", first)
-        self.assertIn('"bgIsolation": "none"', first[first.index("--settings") + 1])
+        self.assertEqual(first[1:3], ["--name", "Shop - payments"])
+        self.assertEqual(second[1:3], ["--resume", "full-1"])
+        self.assertIn("refunds", second[-1])
+        settings = json.loads(first[first.index("--settings") + 1])
+        self.assertEqual(settings["worktree"]["bgIsolation"], "none")
 
-    def test_bad_handoff_is_sent_back_to_the_same_session(self):
-        self.steps([["done"], "## Status\ndone\n"], [["done"], GOOD])
-        self.run_it("start", "1")
-        self.assertIn("DONE:", self.run_it("wait", "1"))
-        fix = self.opened()[1]
-        self.assertEqual(fix[1:3], ["--resume", "full-id"])
-        self.assertIn("missing heading", fix[-1])
+    def run_again_after(self, size, hours_ago, *options, **env):
+        self.steps([["done"], GOOD], [["done"], GOOD])
+        self.call("run", "Pay", "one")
+        self.transcript("full-1", size, hours_ago)
+        self.call("run", "Pay", "two", *options, **env)
+        return self.opened()[1]
 
-    def test_bad_handoff_is_sent_back_only_once(self):
-        self.steps([["done"], None], [["done"], GOOD + "word " * 500])
-        self.run_it("start", "1")
-        self.assertIn("BAD REPORT", self.run_it("wait", "1"))
-        self.assertEqual(len(self.opened()), 2)
-        self.assertIn("[~] 1.", self.plan.read_text())
+    def test_big_session_is_replaced_and_knows_the_last_report(self):
+        call = self.run_again_after(160_000, 0)
+        self.assertEqual(call[1:3], ["--name", "Pay"])
+        self.assertIn(".phasekit/results/s1.md", call[-1])
+        self.assertTrue((self.root / "results/s1.md").exists())
 
-    def test_permission_prompt_goes_to_the_user(self):
+    def test_medium_session_is_kept_while_the_cache_is_warm(self):
+        self.assertEqual(self.run_again_after(100_000, 0)[1], "--resume")
+
+    def test_medium_session_is_replaced_when_the_cache_expired(self):
+        self.assertEqual(self.run_again_after(100_000, 5)[1], "--name")
+
+    def test_small_session_is_kept_for_days(self):
+        self.assertEqual(self.run_again_after(60_000, 72)[1], "--resume")
+
+    def test_keep_fresh_and_limit_setting(self):
+        self.assertEqual(self.run_again_after(400_000, 72, "--keep")[1], "--resume")
+
+    def test_fresh_option(self):
+        self.assertEqual(self.run_again_after(1_000, 0, "--fresh")[1], "--name")
+
+    def test_limit_setting(self):
+        self.assertEqual(self.run_again_after(60_000, 0, PHASEKIT_LIMIT="50000")[1], "--name")
+
+    def test_only_one_sub_session_at_a_time(self):
         self.steps([["blocked"], None])
-        self.run_it("start", "1")
-        out = self.run_it("wait", "1")
-        self.assertIn("NEEDS USER", out)
-        self.assertIn("claude attach abcdef01", out)
+        self.assertIn("NEEDS USER", self.call("run", "Pay", "one"))
+        self.assertIn("is still blocked", self.call("run", "Search", "two", ok=False))
         self.assertEqual(len(self.opened()), 1)
 
-    def test_wait_after_prompt_does_not_report_the_same_prompt(self):
-        self.steps([["blocked", "blocked", "working", "done"], GOOD])
-        self.run_it("start", "1")
-        self.assertIn("DONE:", self.run_it("wait", "1", "--after-prompt"))
+    def test_wait_after_prompt_does_not_repeat_the_same_prompt(self):
+        self.steps([["blocked", "blocked", "blocked", "working", "done"], None])
+        self.assertIn("NEEDS USER", self.call("run", "Pay", "one"))
+        (self.root / "results/s1.md").write_text(GOOD)
+        self.assertIn("DONE", self.call("wait", "pay", "--after-prompt"))
 
-    def test_question_then_answer_uses_the_same_session(self):
+    def test_bad_report_is_sent_back_only_once(self):
+        self.steps([["done"], None], [["done"], GOOD + "word " * 500])
+        self.assertIn("BAD REPORT", self.call("run", "Pay", "one"))
+        self.assertEqual(self.opened()[1][1:3], ["--resume", "full-1"])
+        self.assertEqual(len(self.opened()), 2)
+
+    def test_question_then_answer(self):
         self.steps([["done"], GOOD.replace("done", "blocked")], [["done"], GOOD])
-        self.run_it("start", "1")
-        self.assertIn("BLOCKED", self.run_it("wait", "1"))
-        self.assertIn("[~] 1.", self.plan.read_text())
-        self.run_it("send", "1", "yes, partial refunds")
-        self.assertIn("DONE:", self.run_it("wait", "1"))
-        self.assertEqual(self.opened()[1][1:3], ["--resume", "full-id"])
+        self.assertIn("BLOCKED", self.call("run", "Pay", "one"))
+        self.assertIn("DONE", self.call("run", "s1", "yes"))
+        self.assertEqual(self.opened()[1][1], "--resume")
 
     def test_crashed_session_is_reported(self):
         self.steps([["failed"], None])
-        self.run_it("start", "1")
-        self.assertIn("STOPPED", self.run_it("wait", "1"))
+        self.assertIn("STOPPED", self.call("run", "Pay", "one"))
 
-    def test_order_and_double_start(self):
-        self.steps([["working"], None])
-        self.assertIn("phase 1 is not done", self.run_it("start", "2", ok=False))
-        self.run_it("start", "1")
-        self.assertIn("in progress", self.run_it("start", "1", ok=False))
-
-    def test_task_session_without_a_plan(self):
-        self.plan.unlink()
+    def test_failed_run_keeps_the_last_report(self):
         self.steps([["done"], GOOD])
-        self.assertIn("Started s1: Write docs", self.run_it("new", "Write docs", "Document the API"))
-        self.assertIn("DONE: s1", self.run_it("wait", "s1"))
-        self.assertIn("Document the API", self.opened()[0][-1])
-
-    def test_list_and_reuse_after_the_feature_is_archived(self):
-        self.steps([["done"], GOOD], [["done"], GOOD], [["done"], GOOD])
-        self.run_it("start", "1")
-        self.run_it("wait", "1")
-        self.plan.write_text(PLAN.replace("Billing", "Search"))
-        self.run_it("start", "1")
-        out = self.run_it("list")
-        self.assertIn("s1   closed   Billing - phase 1 - Models", out)
-        self.assertIn("s2   done     Search - phase 1 - Models", out)
-        self.run_it("wait", "1")
-        self.run_it("send", "s1", "add refunds")
-        self.assertIn("DONE: s1", self.run_it("wait", "s1"))
-        self.assertTrue((self.dir / ".phasekit/results/s1.md").exists())
-        self.assertIn("[x] 1.", self.plan.read_text())
-
-    def test_reads_the_list_from_version_0_2(self):
-        self.steps([["done"], GOOD])
-        (self.dir / ".phasekit/sessions.json").write_text(json.dumps({"1": {
-            "name": "Old", "id": "abc", "session_id": "full-id", "accept_edits": False}}))
-        self.run_it("send", "1", "more")
-        self.assertIn("DONE: s1", self.run_it("wait", "1"))
-
-    def test_open_prints_a_command_when_no_tab_is_possible(self):
-        self.steps([["done"], GOOD])
-        self.run_it("start", "1")
-        for name in ("TMUX", "TERM_PROGRAM", "WT_SESSION", "GNOME_TERMINAL_SCREEN"):
-            self.env.pop(name, None)
-        self.assertIn("claude attach abcdef01", self.run_it("open", "1"))
-
-    def test_failed_send_keeps_the_last_report(self):
-        self.steps([["done"], GOOD])
-        self.run_it("start", "1")
-        self.run_it("wait", "1")
-        self.run_it("send", "1", "more", ok=False)
-        self.assertEqual((self.dir / ".phasekit/handoffs/01.md").read_text(), GOOD)
-        self.assertIn("[x] 1.", self.plan.read_text())
-
-    def test_old_session_does_not_touch_a_new_feature_with_the_same_name(self):
-        self.steps(*[[["done"], GOOD]] * 3)
-        for _ in range(2):
-            self.plan.write_text(PLAN)
-            self.run_it("start", "1")
-            self.run_it("wait", "1")
-        self.run_it("send", "s1", "old work")
-        self.assertIn("[x] 1.", self.plan.read_text())
-        self.assertTrue((self.dir / ".phasekit/handoffs/01.md").exists())
-        self.assertTrue((self.dir / ".phasekit/results/s1.md").exists())
-
-    def test_works_from_a_subfolder(self):
-        self.steps([["done"], GOOD])
-        self.run_it("start", "1")
-        del self.env["CLAUDE_PROJECT_DIR"]
-        (self.dir / "src").mkdir()
-        self.assertIn("s1", self.run_it("list", cwd=self.dir / "src"))
+        self.call("run", "Pay", "one")
+        self.call("run", "Pay", "two", ok=False)
+        self.assertEqual((self.root / "results/s1.md").read_text(), GOOD)
 
     def test_text_from_stdin_is_not_changed(self):
         self.steps([["done"], GOOD], [["done"], GOOD])
-        text = 'price is $5, run `make`, say "hi"'
-        self.run_it("new", "Docs", "-", stdin=text)
-        self.run_it("send", "s1", "-", stdin=text)
+        text = 'price is $5, run `make`, use {braces}, say "hi"'
+        self.call("run", "Pay", "-", stdin=text)
+        self.call("run", "Pay", "-", stdin=text)
         self.assertTrue(all(text in call[-1] for call in self.opened()))
 
-    def test_unknown_session(self):
-        self.assertIn("no sub session", self.run_it("send", "s9", "x", ok=False))
+    def test_list_works_from_a_subfolder_and_shows_sizes(self):
+        self.assertIn("No sub sessions", self.call("list"))
+        self.steps([["done"], GOOD])
+        self.call("run", "Pay", "one")
+        self.transcript("full-1", 62_000)
+        del self.env["CLAUDE_PROJECT_DIR"]
+        (self.dir / "src").mkdir()
+        self.assertIn("s1   done        62k  Pay", self.call("list", cwd=self.dir / "src"))
 
-    def test_note_for_a_new_chat(self):
-        note = json.loads(self.run_it("note"))["hookSpecificOutput"]["additionalContext"]
-        self.assertIn("2. API (todo)", note)
-        self.plan.write_text(PLAN.replace("[ ]", "[x]"))
-        self.assertEqual(self.run_it("note"), "")
-        self.plan.unlink()
-        self.assertEqual(self.run_it("note"), "")
+    def test_sessions_from_older_versions_still_work(self):
+        self.root.mkdir()
+        old = {"name": "Old", "id": "abc", "session_id": "full-id", "accept_edits": False}
+        for data in ({"1": old}, [{**old, "ref": "s1", "feature": "F", "phase": 1,
+                                   "report": ".phasekit/handoffs/01.md"}]):
+            (self.root / "sessions.json").write_text(json.dumps(data))
+            self.steps([["done"], GOOD])
+            self.assertIn("DONE: s1", self.call("run", "Old", "more"))
+
+    def test_open_prints_a_command_when_no_tab_is_possible(self):
+        self.steps([["done"], GOOD])
+        self.call("run", "Pay", "one")
+        for name in ("TMUX", "TERM_PROGRAM", "WT_SESSION", "GNOME_TERMINAL_SCREEN"):
+            self.env.pop(name, None)
+        self.assertIn("claude attach abcdef01", self.call("open", "pay"))
+        self.assertIn("no sub session", self.call("open", "nope", ok=False))
+
+    def test_usage(self):
+        self.transcript("a", 1000)
+        self.transcript("b", 500)
+        self.assertRegex(self.call("usage"), r"TOTAL\s+2\s+1,500\s+1,500")
+
+    # hooks
+
+    def hook(self, name, **env):
+        event = {"session_id": "main", "transcript_path": self.path}
+        out = self.call(name, stdin=json.dumps(event), **env)
+        return json.loads(out) if out else None
+
+    def test_hooks_are_silent_in_a_normal_project(self):
+        self.path = self.transcript("main", 900_000)
+        self.assertIsNone(self.hook("note"))
+        self.assertIsNone(self.hook("size"))
+        self.assertFalse(self.root.exists())
+
+    def test_note_gives_a_new_chat_the_saved_progress(self):
+        self.path = None
+        self.root.mkdir()
+        (self.root / "progress.md").write_text("## Next\nBuild refunds\n")
+        note = self.hook("note")["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("Build refunds", note)
+        self.assertIsNone(self.hook("note", PHASEKIT_SUB="1"))
+
+    def test_size_warning_goes_to_the_user_and_does_not_nag(self):
+        self.root.mkdir()
+        (self.root / "plan.md").write_text("# Shop\n")
+        self.path = self.transcript("main", 100_000)
+        self.assertIsNone(self.hook("size"))
+        self.path = self.transcript("main", 160_000)
+        self.assertIsNone(self.hook("size", PHASEKIT_SUB="1"))
+        self.assertEqual(list(self.hook("size")), ["systemMessage"])
+        self.assertIsNone(self.hook("size"))
+        self.path = self.transcript("main", 215_000)
+        self.assertIn("215k", self.hook("size")["systemMessage"])
 
 
 if __name__ == "__main__":
