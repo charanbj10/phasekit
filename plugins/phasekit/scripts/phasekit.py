@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
-"""phasekit: keeps very large projects going across many Claude Code sessions.
+"""phasekit: a main session that shares a very large project with named sub sessions.
 
-  run NAME TASK [--accept-edits] [--fresh | --keep]
+  ask NAME QUESTION           ask the sub session that owns an area, and print its answer
+  run NAME TASK [--owns TEXT] [--accept-edits] [--fresh | --keep]
                               give a task to the sub session NAME and wait for its report
   wait NAME [--after-prompt]  wait again, for example after a permission prompt
   open NAME                   show it in a new terminal tab
-  list                        every sub session, with its state and size
+  list                        every sub session, what it owns, its state and size
   usage                       tokens used by every session of this project
 
 `run` continues the sub session NAME if it exists, and creates it if not. It starts a
-new one when continuing would cost more. TASK can be "-" to read it from stdin.
+new one when continuing would cost more. TASK and QUESTION can be "-" to read stdin.
 NAME can also be a reference from the list, such as s4.
 
 Hooks: `note` tells a new chat where the project stands, `size` warns about a big chat.
@@ -50,6 +51,7 @@ PROMPT = Path(__file__).resolve().parents[1] / "prompts" / "task.md"
 MAX_WORDS = 300
 SECTIONS = ["## Status", "## Done", "## Decisions", "## Files changed", "## Open issues"]
 POLL_SECONDS = float(os.environ.get("PHASEKIT_POLL_SECONDS", "5"))
+IDLE_SECONDS = float(os.environ.get("PHASEKIT_IDLE_SECONDS", "900"))
 CACHE_SECONDS = 3600  # after about an hour, Claude must cache the whole chat again
 # Sub sessions build on each other's files, so they must share one folder.
 SETTINGS = json.dumps({"worktree": {"bgIsolation": "none"}, "env": {"PHASEKIT_SUB": "1"}})
@@ -64,11 +66,15 @@ def read_text(value):
 
 
 def size_limit():
-    """Largest context, in tokens, before a fresh session is the better choice."""
+    """Largest context, in tokens, before a fresh session is the better choice.
+
+    Text in the cache is so cheap that keeping a chat costs less than reading the code
+    again. So this is high, and only lower when the cache has expired (why_fresh).
+    """
     try:
-        return int(os.environ.get("PHASEKIT_LIMIT", "150000"))
+        return int(os.environ.get("PHASEKIT_LIMIT", "300000"))
     except ValueError:
-        fail("PHASEKIT_LIMIT must be a whole number of tokens, such as 150000")
+        fail("PHASEKIT_LIMIT must be a whole number of tokens, such as 300000")
 
 
 # --- the list of sub sessions -----------------------------------------------
@@ -111,6 +117,10 @@ def report_path(name, ref):
     return f".phasekit/results/{slug}-{ref}.md" if taken else path
 
 
+def described(session):
+    return session["name"] + (f" (owns: {session['owns']})" if session.get("owns") else "")
+
+
 def require_session(name):
     session = find_session(name)
     if not session:
@@ -130,10 +140,14 @@ def claude(*args):
         fail("the 'claude' command was not found")
 
 
-def open_in_background(options, prompt, accept_edits):
+def session_options(session):
+    mode = ["--permission-mode", "acceptEdits"] if session["accept_edits"] else []
+    return ["--name", session["name"], *mode, "--settings", SETTINGS]
+
+
+def open_in_background(options, prompt):
     """Start or continue a background session and return its short id."""
-    mode = ["--permission-mode", "acceptEdits"] if accept_edits else []
-    result = claude("--bg", *options, *mode, "--settings", SETTINGS, prompt)
+    result = claude("--bg", *options, prompt)
     output = result.stdout + result.stderr
     found = re.search(r"backgrounded\s+\S+\s+([0-9a-f]{6,})", output)
     if result.returncode or not found:
@@ -151,20 +165,19 @@ def running_sessions():
 
 
 def remember_full_id(session, row):
-    if row.get("sessionId") and not session["session_id"]:
+    if row.get("sessionId") and row["sessionId"] != session["session_id"]:
         session["session_id"] = row["sessionId"]
         save_session(session)
 
 
 def full_id(session):
-    if not session["session_id"]:
+    if not (session["session_id"] or "").startswith(session["id"]):
         remember_full_id(session, running_sessions().get(session["id"], {}))
     return session["session_id"]
 
 
 def start_session(session, prompt):
-    session["id"] = open_in_background(["--name", session["name"]], prompt,
-                                       session["accept_edits"])
+    session["id"] = open_in_background(session_options(session), prompt)
     session["session_id"] = None
     save_session(session)
     print(f"Started {session['ref']}: {session['name']}", flush=True)
@@ -172,14 +185,17 @@ def start_session(session, prompt):
         show(session, f"claude attach {session['id']}")
 
 
-def continue_session(session, text):
+def continue_session(session, text, new_options=False):
     session_id = full_id(session)
     if not session_id:
         fail(f"cannot find \"{session['name']}\". Look for it in: claude -r")
+    known = session["id"] in running_sessions()
     # A session that is still open must be stopped, or resuming would make a copy.
     claude("stop", session["id"])
-    session["id"] = open_in_background(["--resume", session_id], text,
-                                       session["accept_edits"])
+    # Claude Code remembers the options of a background session. Passing them again also
+    # makes a copy, with a new id, so do that only when they change or are not known.
+    options = session_options(session) if new_options or not known else []
+    session["id"] = open_in_background(["--resume", session_id, *options], text)
     save_session(session)
     print(f"Continued {session['ref']}: {session['name']}", flush=True)
 
@@ -265,23 +281,57 @@ def check_report(session):
 
 # --- commands ---------------------------------------------------------------
 
-def cmd_run(args):
-    name, task = tidy(args.name), read_text(args.task)
-    if not name or not task:
-        fail("give a name and a task")
-    old = find_session(name)
-    states = {i: row.get("state", "working") for i, row in running_sessions().items()}
+def check_nobody_works():
+    states = {i: row.get("state", "working") for i, row in running_sessions().items()
+              if row.get("status") != "idle"}
     busy = next((s for s in load_sessions() if states.get(s["id"]) in ("working", "blocked")), None)
     if busy:
         fail(f"{busy['ref']} \"{busy['name']}\" is still {states[busy['id']]}. Sub sessions share "
              f"the project files, so finish it first: wait {busy['ref']}")
 
+
+def cmd_ask(args):
+    """Questions need no report file: the last reply is the answer."""
+    session, question = require_session(args.name), read_text(args.question)
+    if not question:
+        fail("give a question")
+    check_nobody_works()
+    before = token_report.last_reply(full_id(session))
+    continue_session(session, "Question from the main session. Answer in under 200 words and name the "
+                     f"files. Do not change any files and do not write a report.\n\n{question}")
+
+    def answer():
+        found = token_report.last_reply(session["session_id"])
+        return found if found != before else None
+
+    row = wait_until_idle(session, False, answer)
+    label = f"{session['ref']} \"{session['name']}\""
+    if row["state"] == "blocked":
+        print(f"NEEDS USER: {label} is waiting for: {row.get('waitingFor', 'input')}\n"
+              f"Open it: claude attach {session['id']}")
+        return
+    if not answer():
+        print(f"STOPPED: {label} is {row['state']} without an answer.\n"
+              f"See why: claude logs {session['id']}")
+        return
+    print(f"ANSWER from {label}:\n\n{answer()[1]}")
+
+
+def cmd_run(args):
+    name, task = tidy(args.name), read_text(args.task)
+    if not name or not task:
+        fail("give a name and a task")
+    old = find_session(name)
+    check_nobody_works()
+
     reason = None
     if old and not args.keep:
         reason = "you asked for a new one" if args.fresh else why_fresh(old)
     if old and not reason:
-        if args.accept_edits:
-            old["accept_edits"] = True
+        new_options = args.accept_edits and not old["accept_edits"]
+        old["accept_edits"] = old["accept_edits"] or args.accept_edits
+        if args.owns:
+            old["owns"] = tidy(args.owns)
         report = PROJECT / old["report"]
         report.parent.mkdir(parents=True, exist_ok=True)
         last_report = report.read_text(encoding="utf-8") if report.exists() else None
@@ -289,7 +339,8 @@ def cmd_run(args):
         try:
             continue_session(old, f"New task from the main session:\n\n{task}\n\nWhen finished, "
                              f"write {old['report']} in the same shape as before: "
-                             f"{', '.join(SECTIONS)}. Keep it under {MAX_WORDS} words.")
+                             f"{', '.join(SECTIONS)}. Keep it under {MAX_WORDS} words.",
+                             new_options)
         except SystemExit:
             if last_report is not None:  # nothing was sent, so keep the last report
                 report.write_text(last_report, encoding="utf-8")
@@ -299,6 +350,7 @@ def cmd_run(args):
     ref = f"s{max((int(s['ref'][1:]) for s in load_sessions()), default=0) + 1}"
     name = old["name"] if old else name
     session = {"ref": ref, "name": name, "report": report_path(name, ref),
+               "owns": tidy(args.owns or (old or {}).get("owns") or ""),
                "accept_edits": args.accept_edits}
     report = PROJECT / session["report"]
     report.parent.mkdir(parents=True, exist_ok=True)
@@ -321,12 +373,22 @@ def cmd_run(args):
     return finish(session)
 
 
-def wait_until_idle(session, skip_blocked):
-    """Return Claude Code's row for the session once it is no longer working."""
+def wait_until_idle(session, skip_blocked, ready):
+    """Return Claude Code's row for the session once it is no longer working.
+
+    A small model guesses the "state" from the last message, so it can be wrong. The
+    "status" is a fact: an idle session whose result is there is done, whatever the state.
+    """
+    idle_since = None
     while True:
         row = running_sessions().get(session["id"], {"state": "closed"})
         row.setdefault("state", "working")
         remember_full_id(session, row)
+        idle_since = (idle_since or time.time()) if row.get("status") == "idle" else None
+        if idle_since and row["state"] in ("working", "blocked") and ready():
+            return {**row, "state": "done"}
+        if idle_since and row["state"] == "working" and time.time() - idle_since > IDLE_SECONDS:
+            return {**row, "state": "done"}  # nothing happens any more
         if row["state"] != "blocked":
             skip_blocked = False
         if row["state"] != "working" and not skip_blocked:
@@ -339,7 +401,8 @@ def finish(session, after_prompt=False):
     label = f"{session['ref']} \"{session['name']}\""
     asked_to_fix = False
     while True:
-        row = wait_until_idle(session, after_prompt and not asked_to_fix)
+        row = wait_until_idle(session, after_prompt and not asked_to_fix,
+                              lambda: not check_report(session)[1])
         status, problems = check_report(session)
         if not problems:
             break
@@ -385,7 +448,7 @@ def cmd_list(_args):
         remember_full_id(session, row)
         size, _ = token_report.context_size(session["session_id"])
         print(f"{session['ref']:<5}{row.get('state', 'closed'):<9}"
-              f"{f'{size // 1000}k' if size else '-':>6}  {session['name']}")
+              f"{f'{size // 1000}k' if size else '-':>6}  {described(session)}")
 
 
 def cmd_usage(_args):
@@ -409,13 +472,17 @@ def cmd_note(_args):
         parts.append("Saved progress (.phasekit/progress.md):\n" + text[:3000])
     elif PLAN.exists():
         parts.append("This project has a plan in .phasekit/plan.md.")
-    sessions = load_sessions()
-    if sessions:
-        names = list(dict.fromkeys(s["name"] for s in reversed(sessions)))[:10]
-        parts.append("Sub sessions that can be reused: " + "; ".join(names))
+    newest = {session["name"].casefold(): session for session in load_sessions()}
+    if newest:
+        parts.append("Sub sessions of this project:\n"
+                     + "\n".join(f"- {described(s)}" for s in list(newest.values())[-15:]))
     if parts:
-        parts.append("Use this only if the user continues that work. Answer questions and do small "
-                     "tasks directly, without phasekit.")
+        parts.append(
+            "You are the main session. For each request, decide in this order: "
+            "1. Can you do it well yourself with what is in this chat, or is it small? Do it. "
+            "2. Does a sub session above own that area? Give it the question, bug or change with "
+            "the phasekit:phases skill, instead of reading its code yourself. "
+            "3. Is it a big new area? Create a sub session. Otherwise do it yourself.")
         print(json.dumps({"hookSpecificOutput": {
             "hookEventName": "SessionStart",
             "additionalContext": "phasekit: " + "\n\n".join(parts)}}))
@@ -433,8 +500,8 @@ def cmd_size(_args):
         return
     NOTICES.write_text(json.dumps({event.get("session_id"): size}), encoding="utf-8")
     print(json.dumps({"systemMessage":
-                      f"phasekit: this chat is {size // 1000}k tokens. At a good stopping point, say "
-                      "\"save progress\", then type /clear and \"continue\"."}))
+                      f"phasekit: this chat is {size // 1000}k tokens. You can keep working. Before a "
+                      "long break, say \"save progress\", then type /clear, and later \"continue\"."}))
 
 
 def main():
@@ -450,10 +517,14 @@ def main():
     p = command("run", cmd_run)
     p.add_argument("name")
     p.add_argument("task")
+    p.add_argument("--owns", help="what this session is responsible for, in a few words")
     p.add_argument("--accept-edits", action="store_true")
     which = p.add_mutually_exclusive_group()
     which.add_argument("--fresh", action="store_true", help="always start a new session")
     which.add_argument("--keep", action="store_true", help="always continue the old session")
+    p = command("ask", cmd_ask)
+    p.add_argument("name")
+    p.add_argument("question")
     p = command("wait", cmd_wait)
     p.add_argument("name")
     p.add_argument("--after-prompt", action="store_true")

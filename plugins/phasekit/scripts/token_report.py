@@ -91,6 +91,28 @@ def context_size(session_id):
     return context_size_of(found[0]) if found else (0, 0)
 
 
+def last_reply(session_id):
+    """Return (message id, text) of the newest reply that has text, or None."""
+    found = list(projects_folder().glob(f"*/{session_id}.jsonl")) if session_id else []
+    if not found:
+        return None
+    newest, texts = None, {}
+    for line in found[0].read_text(encoding="utf-8", errors="replace").splitlines():
+        try:
+            row = json.loads(line)
+            if (row.get("type") != "assistant" or row.get("isSidechain")
+                    or row.get("isApiErrorMessage")):  # such as a usage limit
+                continue
+            message = row["message"]
+            words = [part["text"] for part in message["content"] if part.get("type") == "text"]
+        except (ValueError, KeyError, TypeError, AttributeError):
+            continue
+        if words:  # one reply can span several lines
+            newest = message.get("id")
+            texts[newest] = "\n".join([*texts.get(newest, "").splitlines(), *words]).strip()
+    return (newest, texts[newest]) if newest else None
+
+
 def collect(folder):
     projects = projects_folder()
     sessions, models, seen = [], set(), set()
