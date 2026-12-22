@@ -96,3 +96,7 @@ claude --plugin-dir ./plugins/phasekit   # try local changes
 python3 -m unittest discover tests       # uses a fake claude, costs nothing
 claude plugin validate .
 ```
+
+## License
+
+[MIT](LICENSE)
