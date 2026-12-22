@@ -4,7 +4,7 @@ A Claude Code plugin for **very large projects**: work that lasts days or weeks 
 
 It saves where you are, so a fresh chat can continue without explanations. For big separate parts of a project, it also gives you named sub sessions that you can reopen and reuse.
 
-**Status: early version (0.4.0).** Savings on very large projects are not proven yet.
+**Status: early version (0.4.1).** Savings on very large projects are not proven yet.
 
 ## When not to use it
 
@@ -70,9 +70,11 @@ If a sub session needs a permission, your main chat tells you. Claude never appr
 .phasekit/
   plan.md          goal, rules, areas and steps
   progress.md      where you stopped
-  results/s1.md    last report of each sub session
+  results/shop-payments.md   last report of the "Shop - payments" sub session
   sessions.json    the list of sub sessions
 ```
+
+Each sub session keeps one report, which its next report replaces. When a session is replaced, the last report is kept once as `shop-payments-previous.md`.
 
 There is no server or database. If you commit this folder, leave out `sessions.json` and `notices.json`, which only work on your computer.
 
