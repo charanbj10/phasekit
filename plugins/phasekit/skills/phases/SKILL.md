@@ -1,6 +1,10 @@
 ---
 name: phases
 description: Run work in named Claude Code sub sessions, so this chat stays small. Use when the user asks for a feature that needs several separate stages of work across many files, such as a billing system or a full auth flow; wants to continue a feature saved in .phasekit/; or asks to create, list, open or reuse a sub session. Do not use for bug fixes, questions, or anything that fits in one stage, unless the user asks for a sub session.
+allowed-tools:
+  - Bash(python3 "${CLAUDE_PLUGIN_ROOT}/scripts/phasekit.py" list)
+  - Bash(python3 "${CLAUDE_PLUGIN_ROOT}/scripts/phasekit.py" wait *)
+  - Bash(python3 "${CLAUDE_PLUGIN_ROOT}/scripts/phasekit.py" open *)
 ---
 
 # Sub sessions
@@ -9,7 +13,7 @@ This is the main session. You plan and coordinate. Each phase or task runs in it
 
 Keep this chat small: do not read the files a sub session changed or its output, unless the user asks.
 
-The script is `python3 "${CLAUDE_PLUGIN_ROOT}/scripts/phasekit.py"`, written below as `phasekit`. Run it from the project folder.
+The script is `python3 "${CLAUDE_PLUGIN_ROOT}/scripts/phasekit.py"`, written below as `phasekit`. Run it from the project folder, `${CLAUDE_PROJECT_DIR}`.
 
 | Command | Use |
 |---|---|
@@ -21,6 +25,16 @@ The script is `python3 "${CLAUDE_PLUGIN_ROOT}/scripts/phasekit.py"`, written bel
 | `phasekit list` | Every sub session of this project, old features included |
 
 WHICH is a phase number of the current feature, such as `1`, or a name from the list, such as `s4`.
+
+Pass any text from the user, or longer than a few words, through stdin with a quoted heredoc. Inside double quotes the shell would change prices, backticks and quotes:
+
+```
+phasekit send 1 - <<'EOF'
+The full message
+EOF
+```
+
+`phasekit new "Title" -` and `phasekit start N --note -` read stdin the same way.
 
 ## Start a feature
 
