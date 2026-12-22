@@ -1,10 +1,24 @@
 # phasekit
 
-A Claude Code plugin for **very large projects**: work that lasts days or weeks and does not fit in one chat.
+A Claude Code plugin for **very large projects**: work that lasts days or weeks and has several big areas.
 
-It saves where you are, so a fresh chat can continue without explanations. For big separate parts of a project, it also gives you named sub sessions that you can reopen and reuse.
+Your chat is the **main session**. Big areas can get their own **sub session**: a real, named Claude Code session that builds the area, remembers it, and gets the later questions, bugs and changes about it.
 
-**Status: early version (0.4.1).** Savings on very large projects are not proven yet.
+```text
+             main session
+        (plans, knows who owns what)
+        /          |           \
+    Orders      Payments      Search
+  sub session  sub session  sub session
+```
+
+For each request, the main session decides:
+
+1. Can I do it well myself? Then it does it.
+2. Does a sub session own this area? Then it asks that one.
+3. Is it a big new area? Then it creates a sub session. Otherwise it does it itself.
+
+**Status: early version (0.5.0).** Token savings are not proven. See below.
 
 ## When not to use it
 
@@ -15,7 +29,7 @@ For small and medium features, use normal Claude Code. We built the same finance
 | Normal chat | 275k | Complete, all tests pass |
 | phasekit 0.3 | 1,000k | Complete, similar quality |
 
-Every new session has a starting cost, so splitting medium work wastes tokens. This is one run on one app. Since 0.4, phasekit is told to leave questions, fixes, and small and medium features to your normal chat.
+Every new session has a starting cost, so splitting medium work wastes tokens. This is one run on one app. Since 0.4, phasekit is told to leave small and medium work to your normal chat.
 
 ## Install
 
@@ -30,23 +44,18 @@ Start a new session afterwards.
 
 ## Use
 
-**Work in your normal chat.** For a very large project, Claude agrees a plan with you and saves it in `.phasekit/plan.md`.
-
-**When the chat gets big,** phasekit shows a short warning. At a good stopping point:
+**Work in your normal chat.** For a very large project, Claude agrees a plan with you and saves it in `.phasekit/plan.md`. It creates sub sessions only when an area is big enough, and sends later work there by itself:
 
 ```text
-You:  save progress
-You:  /clear
-You:  continue
+You:   Refunds can be paid twice
+Main:  asks "Shop - payments", which built refunds, and tells you the result
 ```
 
-The new chat starts small and already knows where you stopped. The same works after a night or a week.
-
-**For a big separate part of the project,** ask for a sub session:
+You can also decide yourself:
 
 ```text
 Create a sub session for payments and add refunds
-Ask the payments session to support partial refunds
+Ask the payments session why refunds are limited to 30 days
 Show my sub sessions
 Open the payments session
 How many tokens has this project used?
@@ -56,11 +65,20 @@ Each one is a real Claude Code session with its own name, such as `Shop - paymen
 
 If a sub session needs a permission, your main chat tells you. Claude never approves it for you.
 
-## How it saves tokens
+**Before a long break,** you can save where you are and come back to a small chat:
 
-- **Fresh chats.** Every message sends the whole chat again, so a small chat is cheaper than a huge one.
-- **Reuse.** The same name continues the same sub session, so you do not pay the starting cost again.
-- **Replace when needed.** A sub session is replaced when it reaches 150k tokens, or 75k if it was not used for an hour, because continuing it would mean caching the whole chat again. The new one reads the last report.
+```text
+You:  save progress
+You:  /clear
+You:  continue
+```
+
+## How it tries to save tokens
+
+- **Ask the owner.** A sub session already has its area's code in its chat. Reading that code again in another chat costs far more than keeping it.
+- **Small main session.** It gets short answers, not the code.
+- **No new sessions without need.** Every session has a starting cost, so the main session does small work itself.
+- **Replace only when it pays off.** A sub session gets a fresh start at 300k tokens, or at 150k if it was not used for an hour, because then the whole chat would have to be cached again. The new one reads the last report.
 - **Areas, not files.** The plan lists folders such as `services/payments/`, and rules for one area go in a `CLAUDE.md` in that folder.
 - **Graphify, if you have it.** With an existing graph, Claude asks it where code is before searching.
 
@@ -82,7 +100,7 @@ There is no server or database. If you commit this folder, leave out `sessions.j
 
 | Environment variable | Default | Meaning |
 |---|---|---|
-| `PHASEKIT_LIMIT` | `150000` | Tokens before a chat counts as big |
+| `PHASEKIT_LIMIT` | `300000` | Tokens before a chat counts as big |
 | `PHASEKIT_OPEN` | on | Set to `0` to stop opening terminal tabs |
 
 ## Limits
