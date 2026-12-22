@@ -1,6 +1,6 @@
 ---
 name: phases
-description: Keeps very large projects going across many sessions. Use ONLY when the user continues a project saved in .phasekit/, asks to save progress, asks for a sub session (create, reuse, list, open), or starts work clearly too large for one chat, such as several days across many parts of a codebase. Never use for questions, explanations, bug fixes, or small and medium features, even with several steps. Those belong in the normal chat.
+description: Shares a very large project between this main session and named sub sessions that each own an area. Use when a question, bug or change belongs to an area that a sub session of this project owns; when the user continues a project saved in .phasekit/, asks to save progress, or asks for a sub session; or when work starts that is clearly too large for one chat, such as several days across many parts of a codebase. Do not use for small and medium work in a project without sub sessions.
 allowed-tools:
   - Bash(python3 "${CLAUDE_PLUGIN_ROOT}/scripts/phasekit.py" list)
   - Bash(python3 "${CLAUDE_PLUGIN_ROOT}/scripts/phasekit.py" usage)
@@ -8,15 +8,54 @@ allowed-tools:
   - Bash(python3 "${CLAUDE_PLUGIN_ROOT}/scripts/phasekit.py" open *)
 ---
 
-# Large projects
+# Main session and sub sessions
 
-## Choose the cheapest way first
+You are the main session. You talk to the user, know who owns what, and stay small. A sub session is a full Claude Code session that built an area and remembers it.
 
-1. **Questions, fixes, small and medium features: just do them in this chat.** No plan, no sub session, no phasekit files. This stays true in a project that already uses phasekit. A medium feature cost 3.6 times more tokens when it was split into sessions.
-2. **Work too large for one chat:** keep working in this chat, with a saved plan and progress (below). This is the default for large projects.
-3. **A sub session:** only for a large, separate part of the project that will be worked on again and again, such as payments, or when the user asks for one. Never for a single small task, unless the user asks.
+## Decide for every request
 
-If you are unsure between 1 and 2, choose 1. You can save progress later if the work grows.
+Ask yourself, in this order:
+
+1. **Can I do it well myself?** Yes, if the answer is already in this chat, or the task is small and does not need much code that I have not read. Then do it here.
+2. **Does an existing sub session own this area?** Then give it the question, bug or change. It already has the code in its context, so reading that code here would pay for it twice.
+3. **Is it a big new area?** Create a sub session only if the area is a large, separate part of a large project, with several features, and work will come back to it. Otherwise do it here.
+
+If two areas are involved, give the work to the one where the change belongs, and tell it what the other one expects. Never create two sub sessions for one area, and never one for a single small task, unless the user asks. In a small or medium project, do everything here: one sub session costs more than it saves.
+
+## Commands
+
+The script is `python3 "${CLAUDE_PLUGIN_ROOT}/scripts/phasekit.py"`, written below as `phasekit`. Run it from the project folder, `${CLAUDE_PROJECT_DIR}`.
+
+**A question** for the owner. Run it in the foreground with a 10 minute timeout:
+
+```
+phasekit ask "Shop - payments" - <<'EOF'
+The question, in the user's words, with what the owner needs to know from this chat.
+EOF
+```
+
+**Work** for the owner, or a new sub session if the name does not exist yet. Run it as a background command with the longest timeout allowed, and do not poll it:
+
+```
+phasekit run "Shop - payments" - --owns "payments, refunds, customer balance" <<'EOF'
+The full task, understandable without this chat. Combine related work into one task.
+EOF
+```
+
+- Name it after the project and the area, and always say with `--owns` what it is responsible for when you create it. Update `--owns` when it takes over more.
+- Always use a quoted heredoc, because the shell would change prices, backticks and quotes.
+- Add `--accept-edits` only if the user allowed edits without asking.
+- The script replaces a sub session by itself when it is too big or too expensive to continue. `--keep` and `--fresh` override that.
+- Sub sessions share the project files, so only one works at a time.
+
+Act on the result:
+
+- `ANSWER` or `DONE`: pass it on in a few lines. Do not check it by reading the code, unless something looks wrong or the user asks.
+- `BLOCKED`: ask the user the question, then `run` the same name with the answer.
+- `NEEDS USER`: it waits for a permission or an answer. Tell the user how to open it, then run `phasekit wait NAME --after-prompt` in the background. Never approve it for them.
+- `STOPPED` or `BAD REPORT`: tell the user what happened and offer to try again.
+
+`phasekit list` shows every sub session and what it owns, `phasekit open NAME` shows one in a new terminal tab, and `phasekit usage` shows the tokens of the whole project.
 
 ## Plan
 
@@ -32,7 +71,7 @@ Two or three sentences.
 - Constraints for all work.
 
 ## Areas
-- Payments: services/payments/
+- Payments: services/payments/ (sub session "Shop - payments")
 - Search: services/search/
 
 ## Steps
@@ -41,14 +80,14 @@ Two or three sentences.
 ```
 
 - List areas and their folders, never single files. Files change too often, and search finds them.
-- Put rules and decisions that matter to one area only in a short `CLAUDE.md` inside that area's folder, because Claude Code loads it only for work there. Ask before changing a `CLAUDE.md` that already exists.
-- Tick steps as they are finished.
+- An area needs no sub session until rule 3 above says so.
+- Rules for one area go in a short `CLAUDE.md` in that area's folder. Ask before changing one that already exists.
 
 If a graphify graph exists (`graphify-out/graph.json`), use the `graphify query` command to find code before searching the files.
 
 ## Save progress
 
-Do this when the user asks, or at a good stopping point once phasekit has warned that the chat is big. Write `.phasekit/progress.md` in under 300 words, replacing the old one:
+Do this when the user asks, usually before a long break. Do not suggest a fresh chat in the middle of work, because reading the code again costs more than keeping the chat. Use the Write tool to write `${CLAUDE_PROJECT_DIR}/.phasekit/progress.md` in under 300 words, replacing the old one. Do this even if the plan is up to date:
 
 ```
 ## Now
@@ -61,33 +100,8 @@ Choices from this chat that are not in the plan or a CLAUDE.md.
 Only files with unfinished work.
 ```
 
-Then tell the user to type `/clear` and `continue`. A new chat gets this file automatically.
+Then tell the user to type `/clear`, and `continue` when they come back. A new chat gets this file and the list of sub sessions automatically.
 
 ## Continue
 
 The saved progress is already in your context after a new start. Say in two lines where things stand, then do the next step. Read the plan only if you need it.
-
-## Sub sessions
-
-The script is `python3 "${CLAUDE_PLUGIN_ROOT}/scripts/phasekit.py"`, written below as `phasekit`. Run it from the project folder, `${CLAUDE_PROJECT_DIR}`.
-
-```
-phasekit run "Shop - payments" - <<'EOF'
-The full task, understandable without this chat. Combine related work into one task.
-EOF
-```
-
-- Name it after the project and the area. The same name continues the same session, with its memory. The script starts a new one by itself when the old one is too big or too expensive to continue. `--keep` and `--fresh` override that.
-- Always pass the task through a quoted heredoc, because the shell would change prices, backticks and quotes.
-- Add `--accept-edits` only if the user allowed edits without asking.
-- Run it as a background command with the longest timeout allowed, and tell the user the name. Do not poll it. If it ends without a result, run `phasekit wait NAME` in the same way.
-- Sub sessions share the project files, so the script runs only one at a time.
-
-Act on the result:
-
-- `DONE`: tell the user in a few lines what was done and any open issue. Do not read the changed files unless the user asks.
-- `BLOCKED`: ask the user the question, then `run` the same name with the answer.
-- `NEEDS USER`: it waits for a permission or an answer. Tell the user how to open it, then run `phasekit wait NAME --after-prompt` in the background. Never approve it for them.
-- `STOPPED` or `BAD REPORT`: tell the user what happened and offer to `run` it again.
-
-`phasekit list` shows every sub session, `phasekit open NAME` shows one in a new terminal tab, and `phasekit usage` shows the tokens used by the whole project.
