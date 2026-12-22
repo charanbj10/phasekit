@@ -32,13 +32,20 @@ if a[0] == "--bg":
     if report is not None:
         path = re.search(r"(?:[Ww]rite|Fix) `?(\\.phasekit/\\w+/[\\w-]+\\.md)", a[-1])[1]
         Path(path).write_text(report)
+    if "Question from" in a[-1] and "SILENT" not in a[-1]:
+        log = Path(os.environ["CLAUDE_CONFIG_DIR"], "projects/x", full + ".jsonl")
+        log.parent.mkdir(parents=True, exist_ok=True)
+        part = lambda t: json.dumps({{"type": "assistant", "message": {{"id": f"r{{n}}",
+            "content": [{{"type": "text", "text": t}}]}}}}) + "\\n"
+        with log.open("a") as f: f.write(part("In pay.py,") + part(f"answer {{n}}"))
     print(f"backgrounded \u00b7 abcdef{{n:02d}} \u00b7 name")
 elif a[0] == "agents" and box.exists():
     b = json.loads(box.read_text())
     state = b["states"].pop(0) if len(b["states"]) > 1 else b["states"][0]
     box.write_text(json.dumps(b))
+    state, _, status = state.partition("+")
     print(json.dumps([{{"id": "other", "state": "working"}}, {{"id": f"abcdef{{b['n']:02d}}",
-        "sessionId": b["full"], "state": state, "waitingFor": "permission prompt"}}]))
+        "sessionId": b["full"], "state": state, "status": status or "busy", "waitingFor": "permission prompt"}}]))
 elif a[0] == "agents":
     print("[]")
 """
@@ -106,7 +113,7 @@ class PhasekitTest(unittest.TestCase):
         return self.opened()[1]
 
     def test_big_session_is_replaced_and_knows_the_last_report(self):
-        call = self.run_again_after(160_000, 0)
+        call = self.run_again_after(310_000, 0)
         self.assertEqual(call[1:3], ["--name", "Pay"])
         self.assertIn(".phasekit/results/pay-previous.md", call[-1])
         names = sorted(p.name for p in (self.root / "results").iterdir())
@@ -134,13 +141,13 @@ class PhasekitTest(unittest.TestCase):
         self.assertLessEqual({"shop-payments.md", "shop-payments-s2.md", "etc.md"}, names)
 
     def test_medium_session_is_kept_while_the_cache_is_warm(self):
-        self.assertEqual(self.run_again_after(100_000, 0)[1], "--resume")
+        self.assertEqual(self.run_again_after(200_000, 0)[1], "--resume")
 
     def test_medium_session_is_replaced_when_the_cache_expired(self):
-        self.assertEqual(self.run_again_after(100_000, 5)[1], "--name")
+        self.assertEqual(self.run_again_after(200_000, 5)[1], "--name")
 
     def test_small_session_is_kept_for_days(self):
-        self.assertEqual(self.run_again_after(60_000, 72)[1], "--resume")
+        self.assertEqual(self.run_again_after(140_000, 72)[1], "--resume")
 
     def test_keep_fresh_and_limit_setting(self):
         self.assertEqual(self.run_again_after(400_000, 72, "--keep")[1], "--resume")
@@ -150,6 +157,33 @@ class PhasekitTest(unittest.TestCase):
 
     def test_limit_setting(self):
         self.assertEqual(self.run_again_after(60_000, 0, PHASEKIT_LIMIT="50000")[1], "--name")
+
+    def test_question_goes_to_the_owner_and_needs_no_report(self):
+        self.steps([["done"], GOOD], [["working", "done"], None], [["done"], None])
+        self.call("run", "Pay", "one", "--owns", "payments, refunds")
+        out = self.call("ask", "pay", "-", stdin="Why $5?")
+        self.assertIn('ANSWER from s1 "Pay":\n\nIn pay.py,\nanswer 2', out)
+        self.assertEqual(self.opened()[1][1:3], ["--resume", "full-1"])
+        self.assertIn("Why $5?", self.opened()[1][-1])
+        self.assertEqual((self.root / "results/pay.md").read_text(), GOOD)
+        self.assertIn("STOPPED", self.call("ask", "pay", "SILENT"))  # not the old answer
+        self.assertIn("no sub session", self.call("ask", "nope", "x", ok=False))
+
+    def test_wrong_state_does_not_wait_forever(self):
+        self.steps([["working", "working+idle"], GOOD], [["blocked+idle"], None],
+                   [["working+idle"], None], [["done"], GOOD])
+        self.assertIn("DONE", self.call("run", "Pay", "one"))
+        self.assertIn("answer 2", self.call("ask", "Pay", "Why?"))
+        self.assertIn("DONE", self.call("run", "Pay", "two", PHASEKIT_IDLE_SECONDS="0"))
+
+    def test_new_chat_learns_who_owns_what(self):
+        self.path = None
+        self.steps([["done"], GOOD], [["done"], GOOD])
+        self.call("run", "Pay", "one", "--owns", "payments,  refunds")
+        self.call("run", "Pay", "two", "--fresh")
+        self.assertIn("Pay (owns: payments, refunds)", self.call("list"))
+        note = self.hook("note")["hookSpecificOutput"]["additionalContext"]
+        self.assertEqual(note.count("- Pay (owns: payments, refunds)"), 1)
 
     def test_only_one_sub_session_at_a_time(self):
         self.steps([["blocked"], None])
@@ -247,14 +281,14 @@ class PhasekitTest(unittest.TestCase):
     def test_size_warning_goes_to_the_user_and_does_not_nag(self):
         self.root.mkdir()
         (self.root / "plan.md").write_text("# Shop\n")
-        self.path = self.transcript("main", 100_000)
+        self.path = self.transcript("main", 250_000)
         self.assertIsNone(self.hook("size"))
-        self.path = self.transcript("main", 160_000)
+        self.path = self.transcript("main", 310_000)
         self.assertIsNone(self.hook("size", PHASEKIT_SUB="1"))
         self.assertEqual(list(self.hook("size")), ["systemMessage"])
         self.assertIsNone(self.hook("size"))
-        self.path = self.transcript("main", 215_000)
-        self.assertIn("215k", self.hook("size")["systemMessage"])
+        self.path = self.transcript("main", 365_000)
+        self.assertIn("365k", self.hook("size")["systemMessage"])
 
 
 if __name__ == "__main__":
