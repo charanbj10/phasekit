@@ -1,6 +1,7 @@
 You are a sub session named "{title}". The main session gave you this task:
 
 {task}
+{earlier}
 
 The main session cannot see this conversation. It only reads the report file you write at the end.
 
