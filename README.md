@@ -18,18 +18,17 @@ For each request, the main session decides:
 2. Does a sub session own this area? Then it asks that one.
 3. Is it a big new area? Then it creates a sub session. Otherwise it does it itself.
 
-**Status: early version (0.5.1).** Token savings are not proven. See below.
+## Why use it
 
-## When not to use it
+- **Organised sessions.** Each big area of your project has its own named session, instead of everything in one long chat.
+- **Reusable sub sessions.** A sub session stays after the work is done. Come back days later for a question, a bug or a new feature, and it still knows the area.
+- **Useful on their own.** Each one is a normal Claude Code session. Open it from `claude -r` and work in it directly.
+- **One place to talk.** Ask the main session, and it passes the work to the right owner.
+- **Saved plan and progress.** The goal, rules, areas and next steps are in your project folder.
 
-For small and medium features, use normal Claude Code. We built the same finance app both ways with Opus 5.6, using phasekit 0.3:
+It is made for big projects. For small and medium work, normal Claude Code is enough.
 
-| | Tokens (weighted by price) | Result |
-|---|---|---|
-| Normal chat | 275k | Complete, all tests pass |
-| phasekit 0.3 | 1,000k | Complete, similar quality |
-
-Every new session has a starting cost, so splitting medium work wastes tokens. This is one run on one app. Since 0.4, phasekit is told to leave small and medium work to your normal chat.
+**Status:** early version (0.5.1).
 
 ## Install
 
@@ -73,13 +72,13 @@ You:  /clear
 You:  continue
 ```
 
-## How it tries to save tokens
+## How it works
 
-- **Ask the owner.** A sub session already has its area's code in its chat. Reading that code again in another chat costs far more than keeping it.
+- **Ask the owner.** Questions, bugs and changes go to the sub session that built the area.
 - **Share what is known.** The main session passes on file paths and facts it already has, so the sub session does not search for them again.
-- **Small main session.** It gets short answers, not the code.
-- **No new sessions without need.** Every session has a starting cost, so the main session does small work itself.
-- **Replace only when it pays off.** A sub session gets a fresh start at 300k tokens, or at 150k if it was not used for an hour, because then the whole chat would have to be cached again. The new one reads the last report.
+- **Short answers back.** The main session gets the result, not all the code.
+- **Only when needed.** The main session does small work itself.
+- **Fresh start for very big sessions.** A sub session is replaced at 300k tokens, or at 150k if it was not used for an hour. The new one keeps the name and reads the last report.
 - **Areas, not files.** The plan lists folders such as `services/payments/`, and rules for one area go in a `CLAUDE.md` in that folder.
 - **Graphify, if you have it.** With an existing graph, Claude asks it where code is before searching.
 
@@ -108,6 +107,7 @@ There is no server or database. If you commit this folder, leave out `sessions.j
 
 - Claude decides when a project is large enough, so it can be wrong. Say "use phasekit" or "do not use phasekit" to decide yourself.
 - A plugin cannot clear your chat, so you type `/clear`.
+- Each sub session is a full Claude Code session, so it counts towards your Claude usage.
 - Sub sessions run one at a time, because they edit the same folder.
 - One very long task can still pass the size limit. It is checked between tasks.
 - The size check and token report read Claude Code's internal transcripts, so an update can break them.
