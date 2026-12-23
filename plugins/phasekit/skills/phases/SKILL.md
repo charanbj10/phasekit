@@ -30,7 +30,8 @@ The script is `python3 "${CLAUDE_PLUGIN_ROOT}/scripts/phasekit.py"`, written bel
 
 ```
 phasekit ask "Shop - payments" - <<'EOF'
-The question, in the user's words, with what the owner needs to know from this chat.
+The question, in the user's words.
+Known: refund limit is in services/payments/refunds.py, can_refund(). Orders calls it from api/orders.py.
 EOF
 ```
 
@@ -39,10 +40,12 @@ EOF
 ```
 phasekit run "Shop - payments" - --owns "payments, refunds, customer balance" <<'EOF'
 The full task, understandable without this chat. Combine related work into one task.
+Known: file paths, function names, causes and decisions you already have.
 EOF
 ```
 
 - Name it after the project and the area, and always say with `--owns` what it is responsible for when you create it. Update `--owns` when it takes over more.
+- **Share what you already know**, so the sub session does not search for it again: file paths with the function or line, what you found out or ruled out, error messages, and decisions of the user. Say what is a guess. Give paths, not pasted code. Do not search or read files only to fill this in, because the owner often knows them already. Leave out `Known:` if you have nothing.
 - Always use a quoted heredoc, because the shell would change prices, backticks and quotes.
 - Add `--accept-edits` only if the user allowed edits without asking.
 - The script replaces a sub session by itself when it is too big or too expensive to continue. `--keep` and `--fresh` override that.
