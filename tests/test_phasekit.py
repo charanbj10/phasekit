@@ -165,6 +165,7 @@ class PhasekitTest(unittest.TestCase):
         self.assertIn('ANSWER from s1 "Pay":\n\nIn pay.py,\nanswer 2', out)
         self.assertEqual(self.opened()[1][1:3], ["--resume", "full-1"])
         self.assertIn("Why $5?", self.opened()[1][-1])
+        self.assertTrue(all("tart from the files and facts" in c[-1] for c in self.opened()[:2]))
         self.assertEqual((self.root / "results/pay.md").read_text(), GOOD)
         self.assertIn("STOPPED", self.call("ask", "pay", "SILENT"))  # not the old answer
         self.assertIn("no sub session", self.call("ask", "nope", "x", ok=False))
