@@ -54,6 +54,7 @@ POLL_SECONDS = float(os.environ.get("PHASEKIT_POLL_SECONDS", "5"))
 IDLE_SECONDS = float(os.environ.get("PHASEKIT_IDLE_SECONDS", "900"))
 CACHE_SECONDS = 3600  # after about an hour, Claude must cache the whole chat again
 # Sub sessions build on each other's files, so they must share one folder.
+USE_KNOWN = "Start from the files and facts given here and in this chat, and search only for what is missing."
 SETTINGS = json.dumps({"worktree": {"bgIsolation": "none"}, "env": {"PHASEKIT_SUB": "1"}})
 
 
@@ -298,7 +299,7 @@ def cmd_ask(args):
     check_nobody_works()
     before = token_report.last_reply(full_id(session))
     continue_session(session, "Question from the main session. Answer in under 200 words and name the "
-                     f"files. Do not change any files and do not write a report.\n\n{question}")
+                     f"files. {USE_KNOWN} Do not change any files and do not write a report.\n\n{question}")
 
     def answer():
         found = token_report.last_reply(session["session_id"])
@@ -337,7 +338,7 @@ def cmd_run(args):
         last_report = report.read_text(encoding="utf-8") if report.exists() else None
         report.unlink(missing_ok=True)
         try:
-            continue_session(old, f"New task from the main session:\n\n{task}\n\nWhen finished, "
+            continue_session(old, f"New task from the main session:\n\n{task}\n\n{USE_KNOWN} When finished, "
                              f"write {old['report']} in the same shape as before: "
                              f"{', '.join(SECTIONS)}. Keep it under {MAX_WORDS} words.",
                              new_options)

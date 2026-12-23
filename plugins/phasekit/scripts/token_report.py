@@ -51,7 +51,7 @@ def read_file(path):
                 "output": usage.get("output_tokens") or 0}
             model = message.get("model") or ""
             messages[message["id"]] = {**tokens, "weighted": weigh(tokens, model)}
-            if model:
+            if model and model != "<synthetic>":  # an error message, not a model
                 models.add(model)
     return folder, name, models, messages
 
