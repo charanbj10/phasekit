@@ -18,7 +18,7 @@ For each request, the main session decides:
 2. Does a sub session own this area? Then it asks that one.
 3. Is it a big new area? Then it creates a sub session. Otherwise it does it itself.
 
-**Status: early version (0.5.0).** Token savings are not proven. See below.
+**Status: early version (0.5.1).** Token savings are not proven. See below.
 
 ## When not to use it
 
@@ -76,6 +76,7 @@ You:  continue
 ## How it tries to save tokens
 
 - **Ask the owner.** A sub session already has its area's code in its chat. Reading that code again in another chat costs far more than keeping it.
+- **Share what is known.** The main session passes on file paths and facts it already has, so the sub session does not search for them again.
 - **Small main session.** It gets short answers, not the code.
 - **No new sessions without need.** Every session has a starting cost, so the main session does small work itself.
 - **Replace only when it pays off.** A sub session gets a fresh start at 300k tokens, or at 150k if it was not used for an hour, because then the whole chat would have to be cached again. The new one reads the last report.
