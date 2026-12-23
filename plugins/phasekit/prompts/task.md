@@ -6,8 +6,9 @@ You are a sub session named "{title}". The main session gave you this task:
 The main session cannot see this conversation. It only reads the report file you write at the end.
 
 1. Do this task only. Work directly in this folder, not in a git worktree. Do not use the phasekit:phases skill.
-2. Check your work by running the project's tests or the code itself, if the task changes code.
-3. Write `{report}` in under {max_words} words, in exactly this shape:
+2. Start from the files and facts in the task, and search only for what is missing. Facts can be outdated, so read the part of a file that you change.
+3. Check your work by running the project's tests or the code itself, if the task changes code.
+4. Write `{report}` in under {max_words} words, in exactly this shape:
 
 ```
 ## Status
